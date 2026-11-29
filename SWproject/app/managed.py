@@ -75,11 +75,15 @@ SAME_DAY_EXIT_OK = ("고점 대비", "위험 종목", "AI 점검")  # 산 날에
 ROTATION_MARK = "새 추천에서 빠짐"
 
 
+RESERVE_SPLIT = 5  # 남겨 둔 돈을 다시 투자할 때 나누는 몫(판 돈 하나 = 한 종목처럼, 한 종목 몰림 방지)
+MIN_BUDGET_FRACTION = 0.005  # 이보다 작은 '다시 살 돈'(투자금 대비)은 자투리로 보고 현금으로 둠
+
+
 class Book:
     """자동 운용 장부. state()는 JSON으로 저장해 이어 쓸 수 있습니다."""
 
     def __init__(self, portfolio: dict[str, Any], cost: float, trail: float, arm: float, rotate: bool,
-                 state: dict[str, Any] | None = None):
+                 state: dict[str, Any] | None = None, halt_drawdown: float | None = None):
         self.source = portfolio.get("source", "all")
         self.picks = portfolio["picks"]
         self.slots = len(self.picks)
@@ -98,12 +102,24 @@ class Book:
         self.trades: list[dict[str, Any]] = list(state.get("trades") or [])
         self.series: list[dict[str, Any]] = list(state.get("series") or [])
         self.reserve = float(state.get("reserve") or 0)  # 약세장이라 사지 않고 남겨 둔 돈(시장이 회복되면 다시 투자)
+        # 비상 정지(Context.halt_drawdown): 최고 평가액, 정지 여부, 알림(정지·재개·분할 반영 등)
+        self.peak_value = float(state.get("peak_value") or max([self.capital] + [point["value"] for point in self.series]))
+        self.halted = bool(state.get("halted"))
+        self.halt_drawdown = halt_drawdown  # 비상 정지 기준(판단 모듈과 상관없이, 단순 방식에도)
+        self.notices: list[dict[str, str]] = list(state.get("notices") or [])
         self.missing: set[str] = set()
 
     def state(self) -> dict[str, Any]:
         return {"started": self.started, "cash": round(self.cash, 4), "held": self.held, "pending": [round(value, 4) for value in self.pending],
                 "banned": sorted(self.banned), "used_snapshot": self.used_snapshot, "closed": self.closed,
-                "trades": self.trades, "series": self.series, "reserve": round(self.reserve, 4)}
+                "trades": self.trades, "series": self.series, "reserve": round(self.reserve, 4),
+                "peak_value": round(self.peak_value, 2), "halted": self.halted, "notices": self.notices[-30:]}
+
+    def _halt(self, ctx: Context | None) -> float | None:
+        return self.halt_drawdown or (ctx.halt_drawdown if ctx is not None else None)
+
+    def notice(self, when: str, text: str) -> None:
+        self.notices.append({"time": when, "text": text})
 
     def _order(self, options: list[tuple[str, str]], snapshot: dict[str, Any], ctx: Context | None) -> list[tuple[str, str, str]]:
         """판단 모듈이 있으면 걸러서 점수 순으로, 없으면 추천 순서 그대로."""
@@ -146,7 +162,8 @@ class Book:
         paid = shares * price * (1 + self.cost / 2)
         self.cash -= paid
         self.held[symbol] = {"symbol": symbol, "name": name, "shares": shares, "buy_price": price, "buy_date": day,
-                             "cost": paid, "peak": price, "last_price": price, **({"weight": weight} if weight is not None else {}),
+                             "cost": paid, "peak": price, "last_price": price, "last_price_day": day,
+                             **({"weight": weight} if weight is not None else {}),
                              **({"buy_time": when} if when else {}), **({"theme": theme} if theme else {}), "buy_reason": reason}
         self.trades.append({"date": day, **({"time": when} if when else {}), "action": "buy", "symbol": symbol, "name": name,
                             "shares": shares, "price": price, "reason": reason})
@@ -184,10 +201,17 @@ class Book:
         buy_price_of: 살 때만 쓰는 가격(예약 체결의 갭 상승 제한). 없으면 price_of.
         exclude: 이번에 사지 않을 종목(방금 판 종목: 새 날 추천으로 제외 목록이 초기화돼도 바로 다시 사지 않게)."""
         sell_price_of, price_of = price_of, buy_price_of or price_of
-        if ctx is not None and (not ctx.weak_market or not ctx.on("weak_half")) and self.reserve > 0:
-            self.pending.append(self.reserve)  # 시장이 회복되면 남겨 둔 돈도 다시 투자
+        if self.reserve > 0 and (ctx is None or not ctx.weak_market or not ctx.on("weak_half")):
+            # 시장이 회복되면(또는 판단 모듈을 안 쓰는 단순 방식이면) 남겨 둔 돈도 다시 투자. 한 종목에 몰리지 않게 몇 몫으로 나눔.
+            self.pending.extend([self.reserve / RESERVE_SPLIT] * RESERVE_SPLIT)
             self.reserve = 0.0
+        # 정수 주로 사고 남은 자투리(투자금의 0.5% 미만)는 따로 묶지 않고 그냥 현금으로(자투리가 '다시 살 돈' 자리를 차지하지 않게)
+        self.pending = [budget for budget in self.pending if budget >= self.capital * MIN_BUDGET_FRACTION]
         themes = {symbol: row["theme"] for symbol, row in snapshot_info(snapshot).items()}
+        if self.halted and self._halt(ctx):
+            if snapshot and snapshot_id(snapshot) != self.used_snapshot:
+                self.used_snapshot = snapshot_id(snapshot)  # 추천은 받아 두되(교체·매수는 안 함) 판 돈은 그대로 기다림
+            return True
         regroup = False
         if snapshot and self.used_snapshot == snapshot["date"]:
             self.used_snapshot = snapshot_id(snapshot)  # 예전 장부는 날짜만 남겼음: 같은 기록이면 새 추천으로 보지 않음
@@ -247,21 +271,24 @@ class Book:
             chosen = self._order([option for option in options if known(option[0])], snapshot, ctx)
             remaining = []
             for budget in self.pending:
-                while chosen:
-                    symbol, name, why = chosen.pop(0)
+                done = False
+                for position, (symbol, name, why) in enumerate(chosen):
                     if not self._theme_ok(themes.get(symbol, ""), budget, ctx):
                         continue  # 테마 쏠림 상한
                     spend = self._budget(budget, ctx)
                     if spend <= 0:
                         # 약세장 비중 상한에 닿음: _budget이 이 돈을 남겨 둔 돈(reserve)으로 옮김(회복되면 다시 투자)
-                        chosen.insert(0, (symbol, name, why))
+                        done = True
                         break
                     if self.buy(symbol, name, spend, price_of(symbol), day, " · ".join(filter(None, [f"{snapshot['date']} 추천", why])),
                                 when, theme=themes.get(symbol, "")):
+                        chosen.pop(position)  # 산 종목만 후보에서 뺌
+                        done = True
                         break
                     if ctx is not None and ctx.weak_market and ctx.on("weak_half"):
                         self.reserve -= budget - spend  # 못 샀으면 남겨 둔 몫을 되돌림
-                else:
+                    # 이 돈으로 1주도 못 사면(비싼 종목) 다음 후보로: 그 종목은 다음 돈을 위해 후보에 남겨 둠(11-29: 자투리 돈이 후보를 다 지우던 문제)
+                if not done:
                     remaining.append(budget)  # 살 추천 종목이 모자라면(또는 판단 모듈이 모두 걸렀으면) 현금으로 두고 기다림
             self.pending = remaining
         return True
@@ -275,6 +302,7 @@ class Book:
                 continue
             item = self.held[symbol]
             item["last_price"] = price
+            item["last_price_day"] = day
             item["peak"] = max(item["peak"], price)
             if ctx is None:
                 hit = item["peak"] >= item["buy_price"] * (1 + self.arm) and price / item["peak"] - 1 <= -self.trail
@@ -290,9 +318,21 @@ class Book:
     def value(self) -> float:
         return self.cash + sum(item["shares"] * item.get("last_price", item["buy_price"]) * (1 - self.cost / 2) for item in self.held.values())
 
-    def mark(self, day: str) -> None:
-        """그날 평가액·현금(같은 날이면 덮어씀). 현금은 검증의 인버스 ETF 비교(놀고 있는 돈으로만 사기)에 씁니다."""
-        point = {"date": day, "value": round(self.value(), 2), "cash": round(self.cash, 2)}
+    def mark(self, day: str, ctx: Context | None = None, when: str | None = None) -> None:
+        """그날 평가액·현금(같은 날이면 덮어씀). 현금은 검증의 인버스 ETF 비교(놀고 있는 돈으로만 사기)에 씁니다.
+        ctx.halt_drawdown이 있으면 비상 정지를 판단: 최고 평가액 대비 그만큼 빠지면 새 매수 정지, 5%p 회복하면 다시 시작."""
+        value = self.value()
+        self.peak_value = max(self.peak_value, value)
+        halt = self._halt(ctx)
+        if halt:
+            drawdown = value / self.peak_value - 1 if self.peak_value else 0.0
+            if not self.halted and drawdown <= -halt:
+                self.halted = True
+                self.notice(when or day, f"비상 정지: 평가액이 최고점 대비 {drawdown * 100:.1f}%(기준 −{halt * 100:.0f}%) — 새 매수를 멈춥니다(매도는 계속)")
+            elif self.halted and drawdown > -(halt - 0.05):
+                self.halted = False
+                self.notice(when or day, f"비상 정지 해제: 최고점 대비 {drawdown * 100:.1f}%로 회복 — 다시 삽니다")
+        point = {"date": day, "value": round(value, 2), "cash": round(self.cash, 2)}
         if self.series and self.series[-1]["date"] == day:
             self.series[-1] = point
         else:
@@ -366,11 +406,11 @@ def replay_book(portfolio: dict[str, Any], prices: dict[str, list[dict[str, Any]
 
 def live_tick(state: dict[str, Any], portfolio: dict[str, Any], quotes: dict[str, float], snapshots: list[dict[str, Any]],
               day: str, now_text: str, cost: float, trail: float, arm: float, rotate: bool,
-              ctx: Context | None = None) -> dict[str, Any]:
+              ctx: Context | None = None, halt_drawdown: float | None = None) -> dict[str, Any]:
     """장중 한 번 확인: quotes(오늘 현재가)로 새 추천 반영·빈 자리 채우기 → 매도 판단 → 오늘 평가액 갱신.
     판 자리는 다음 확인 때 채웁니다. now_text = 'YYYY-MM-DD HH:MM'(한국 시간), 그 전에 만든 추천만 씁니다.
     ctx(시장 약세·분야 흐름·AI 점검·종목 흐름)가 있으면 판단 모듈로 사고팝니다."""
-    book = Book(portfolio, cost, trail, arm, rotate, state)
+    book = Book(portfolio, cost, trail, arm, rotate, state, halt_drawdown)
     ready = [snapshot for snapshot in usable_snapshots(snapshots, book.source)
              if (snapshot.get("generated_at") or f"{snapshot['date']} 23:59") <= now_text]
     snapshot = ready[-1] if ready else None
@@ -379,8 +419,48 @@ def live_tick(state: dict[str, Any], portfolio: dict[str, Any], quotes: dict[str
         book.start(price_of, day, snapshot, now_text)
     book.rebalance(snapshot, price_of, day, known=lambda symbol: True, when=now_text, ctx=ctx)
     book.check_exits(price_of, day, now_text, ctx=ctx, snapshot=snapshot)
-    book.mark(day)
+    book.mark(day, ctx, now_text)
     return book.state()
+
+
+# --- 분할·병합과 이상 가격 -----------------------------------------------------------------------
+SPLIT_RATIOS = (2, 3, 4, 5, 10, 20, 25, 50, 100, 1.5, 1 / 2, 1 / 3, 1 / 4, 1 / 5, 1 / 10, 1 / 20, 1 / 25, 1 / 50, 1 / 100, 2 / 3)
+SPLIT_GAP = 0.25  # 어제 기록한 가격과 오늘 받은 어제 종가가 이만큼 넘게 다르면 분할·병합이나 자료 오류
+DAILY_LIMIT = {"KR": 0.31, "US": 0.60}  # 하루 변동이 이보다 크면 자료 오류로 보고 그 종목은 그 확인 때 거래 안 함(국장 가격 제한폭 30%)
+
+
+def check_prices(state: dict[str, Any], candles: dict[str, list[dict[str, Any]]], day: str, market: str,
+                 when: str) -> tuple[dict[str, Any], set[str]]:
+    """장중 확인 전에: 보유 종목의 액면 분할·병합을 장부에 반영하고, 믿기 어려운 가격의 종목을 돌려줍니다(그 확인 때는 거래 안 함).
+    일봉은 분할 뒤 과거 가격까지 고쳐서 오므로, 어제 장부에 남긴 가격과 오늘 받은 '어제 종가'의 비율이 분할 비율이 됩니다."""
+    state = {**state, "held": {symbol: dict(item) for symbol, item in (state.get("held") or {}).items()},
+             "notices": list(state.get("notices") or [])}
+    suspicious: set[str] = set()
+    for symbol, item in state["held"].items():
+        rows = [row for row in candles.get(symbol) or [] if row.get("close")]
+        if len(rows) < 2 or rows[-1]["date"] != day:
+            continue
+        previous = rows[-2]
+        if item.get("last_price") and (item.get("last_price_day") or "") < day and previous["date"] >= (item.get("last_price_day") or ""):
+            ratio = item["last_price"] / previous["close"]
+            if abs(ratio - 1) > SPLIT_GAP:
+                factor = next((value for value in SPLIT_RATIOS if abs(ratio / value - 1) < 0.04), None)
+                if factor:
+                    item["shares"] = round(item["shares"] * factor, 6)
+                    for key in ("buy_price", "peak", "last_price"):
+                        item[key] = item[key] / factor
+                    item["last_price_day"] = previous["date"]
+                    state["notices"].append({"time": when, "text": f"{item['name']}: 액면 분할·병합 반영(1주 → {factor:g}주), 수량·산 가격을 맞춤"})
+                else:
+                    suspicious.add(symbol)
+                    state["notices"].append({"time": when, "text": f"{item['name']}: 어제 가격이 {ratio:.2f}배로 달라져 확인 전까지 거래하지 않음"})
+                    continue
+        change = rows[-1]["close"] / previous["close"] - 1
+        if abs(change) > DAILY_LIMIT.get(market.upper(), 0.6):
+            suspicious.add(symbol)
+            state["notices"].append({"time": when, "text": f"{item['name']}: 하루 {change * 100:+.0f}% 변동은 자료 오류일 수 있어 이번 확인에서 거래하지 않음"})
+    state["notices"] = state["notices"][-30:]
+    return state, suspicious
 
 
 GAP_LIMIT = 0.03  # 갭 상승 기준(시가가 전날 종가보다 이만큼 넘게 높게 시작)
@@ -388,16 +468,17 @@ GAP_LIMIT = 0.03  # 갭 상승 기준(시가가 전날 종가보다 이만큼 �
 GAP_SKIP = False
 
 
-PLAN_RULES_VERSION = 2  # 판단 규칙·기준값 코드를 바꾸면 올림 → 체결 전 예약을 새 규칙으로 다시 만듦
+PLAN_RULES_VERSION = 4  # 판단 규칙·기준값 코드를 바꾸면 올림 → 체결 전 예약을 새 규칙으로 다시 만듦
 
 
-def plan_signature(trail: float, rotate: bool) -> str:
-    """예약을 만든 설정. 다르면(새 추천 교체를 끄거나 매도 기준이 바뀌면) 그 예약은 쓰지 않고 다시 만듭니다."""
-    return f"v{PLAN_RULES_VERSION}:rotate={int(rotate)}:trail={trail}:gap={int(GAP_SKIP)}"
+def plan_signature(trail: float, rotate: bool, strategy: str = "decision") -> str:
+    """예약을 만든 설정. 다르면(새 추천 교체를 끄거나 매도 기준·운용 방식이 바뀌면) 그 예약은 쓰지 않고 다시 만듭니다."""
+    return f"v{PLAN_RULES_VERSION}:{strategy}:rotate={int(rotate)}:trail={trail}:gap={int(GAP_SKIP)}"
 
 
 def plan_orders(state: dict[str, Any], portfolio: dict[str, Any], closes: dict[str, float], snapshots: list[dict[str, Any]],
-                for_day: str, now_text: str, cost: float, trail: float, arm: float, rotate: bool, ctx: Context) -> dict[str, Any]:
+                for_day: str, now_text: str, cost: float, trail: float, arm: float, rotate: bool, ctx: Context | None,
+                strategy: str = "decision") -> dict[str, Any]:
     """장 마감 뒤 예약 주문: 마지막 종가와 그때까지의 추천·AI 점검으로 다음 장 시가에 팔고 살 것을 미리 정합니다(장부는 바꾸지 않음)."""
     ready = [snapshot for snapshot in usable_snapshots(snapshots, portfolio.get("source", "all"))
              if (snapshot.get("generated_at") or f"{snapshot['date']} 23:59") <= now_text]
@@ -415,7 +496,7 @@ def plan_orders(state: dict[str, Any], portfolio: dict[str, Any], closes: dict[s
             order["limit"] = round(trade["price"] * (1 + GAP_LIMIT), 4)
         orders.append(order)
     return {"for_day": for_day, "based_on": snapshot_id(snapshot) if snapshot else None, "created_at": now_text,
-            "orders": orders, "executed": False, "signature": plan_signature(trail, rotate)}
+            "orders": orders, "executed": False, "signature": plan_signature(trail, rotate, strategy)}
 
 
 def execute_plan(state: dict[str, Any], portfolio: dict[str, Any], opens: dict[str, dict[str, float]], snapshots: list[dict[str, Any]],
@@ -462,15 +543,11 @@ def execute_plan(state: dict[str, Any], portfolio: dict[str, Any], opens: dict[s
 
 
 def next_session_day(market: str, local_now: Any, opens_at: Any) -> str:
-    """다음 정규장 날짜(그 시장 기준). 오늘 장 시작 전이면 오늘. 공휴일은 따지지 않습니다."""
-    from datetime import timedelta
+    """다음 정규장 날짜(그 시장 기준). 오늘이 거래일이고 장 시작 전이면 오늘. 거래소 휴장일은 건너뜀(app/market_calendar)."""
+    from .market_calendar import next_trading_day
 
     day = local_now.date()
-    if not (day.weekday() < 5 and local_now.time() < opens_at):
-        day += timedelta(days=1)
-    while day.weekday() >= 5:
-        day += timedelta(days=1)
-    return day.isoformat()
+    return next_trading_day(market, day, include=local_now.time() < opens_at).isoformat()
 
 
 def needed_symbols(state: dict[str, Any], portfolio: dict[str, Any], snapshots: list[dict[str, Any]], now_text: str) -> list[str]:
@@ -505,7 +582,8 @@ def book_view(state: dict[str, Any], cost: float, prices: dict[str, list[dict[st
     return {"holdings": holdings, "closed": list(reversed(state.get("closed") or [])), "trades": state.get("trades") or [],
             "series": series, "cash": round(state["cash"], 2), "pending_cash": round(sum(state.get("pending") or []), 2),
             "reserve_cash": round(state.get("reserve") or 0, 2), "used_snapshot": state.get("used_snapshot"),
-            "plan": state.get("plan")}
+            "plan": state.get("plan"), "halted": bool(state.get("halted")), "notices": (state.get("notices") or [])[-10:],
+            "peak_value": state.get("peak_value")}
 
 
 def simulate_managed(portfolio: dict[str, Any], prices: dict[str, list[dict[str, Any]]], index_candles: list[dict[str, Any]],

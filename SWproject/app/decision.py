@@ -74,6 +74,8 @@ class Context:
     weak_mode: str = "half"
     weak_target: float = 0.5
     thesis_r20: float = -0.05  # 추천 근거 약화 매도의 20일 수익률 기준(THESIS_R20)
+    # 비상 정지: 평가액이 최고점 대비 이만큼 빠지면 새 매수를 멈춤(매도는 계속). None이면 안 씀(검증은 안 씀, 장중 운용만)
+    halt_drawdown: float | None = None
 
     def on(self, rule: str) -> bool:
         return rule in self.rules
@@ -162,6 +164,7 @@ async def ai_review(market: str, positions: list[dict[str, Any]], weak_market: b
         "gain은 산 가격 대비 수익률, from_peak은 산 뒤 최고가 대비, r5·r20은 5·20일 수익률(모두 %), ma20은 20일 평균선 위/아래, "
         "rsi는 RSI(14), evidence는 근거 점수(0~100, 50 중립), recommended는 최신 추천에 들어 있는지, risk는 위험 종목 지정 여부, "
         "theme_flow는 그 테마의 흐름, market_weak는 대표 지수가 60일 평균선 아래인지다. "
+        "hist가 있으면 이 종목에 대한 최근 판단과 그 뒤 지수 대비 성적이다(참고만 하고 지금 수치를 우선한다). "
         "추세가 살아 있고 근거가 유지되면 hold, 근거가 무너졌거나(추천 제외·평균선 아래·하락 흐름이 겹침) 위험이 뚜렷하면 sell이다. "
         "잠깐의 하락만으로 팔지 말고, 확실한 근거가 있을 때만 sell을 고른다. 자료에 없는 사실은 쓰지 않는다. "
         'JSON으로만 답한다: {"reviews": [{"symbol": "...", "action": "hold|sell", "reason": "근거 수치를 포함한 한국어 1문장"}]}'

@@ -511,10 +511,12 @@ AUTO_RECORD_CHECK_SECONDS = 10 * 60
 
 
 def due_record_session(market: str, now: datetime) -> str | None:
-    """지금 자동 기록할 장(그 시장의 거래일, YYYY-MM-DD). 없으면 None. 주말은 건너뛰고 공휴일은 따지지 않습니다."""
+    """지금 자동 기록할 장(그 시장의 거래일, YYYY-MM-DD). 없으면 None. 주말·거래소 휴장일은 건너뜁니다."""
+    from ..market_calendar import is_trading_day
+
     for offset in (0, 1):
         day = now.date() - timedelta(days=offset)
-        if day.weekday() >= 5:
+        if not is_trading_day(market, day):
             continue
         ready = session_close(market, day.isoformat()) + AUTO_RECORD_DELAY
         if ready <= now < ready + AUTO_RECORD_WINDOW:

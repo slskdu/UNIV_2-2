@@ -23,7 +23,7 @@ from .exit_signals import MANAGED_TRAIL, TRAIL_ARM, TRAIL_DROP
 from .managed import Book, replay_book
 from .redis_client import get_json, set_json
 from .signals import compute_signals
-from .simulation import CANDLE_CONCURRENCY, COST, MIN_HISTORY, _candles, build_universe
+from .simulation import CANDLE_CONCURRENCY, COST, MIN_HISTORY, build_universe
 
 logger = logging.getLogger(__name__)
 
@@ -69,11 +69,20 @@ def daily_snapshots(series: dict[str, list[dict[str, Any]]], names: dict[str, st
     return snapshots
 
 
+FOLDS = 4  # 검증 기간을 이만큼 구간으로 나눠, 규칙이 여러 구간에서 같은 방향으로 도움이 됐는지 봄
+
+
+def _fold_bounds(days: list[str]) -> list[tuple[str, str]]:
+    """[(구간 시작 직전 날, 구간 끝 날)] — 앞 구간의 끝이 다음 구간의 시작(기준)."""
+    edges = [days[0]] + [days[min(len(days) - 1, (len(days) * part) // FOLDS)] for part in range(1, FOLDS)] + [days[-1]]
+    return list(zip(edges[:-1], edges[1:]))
+
+
 def stats(book: Book, capital: float, index: dict[str, float], days: list[str]) -> dict[str, Any]:
-    """전체·앞 절반·뒤 절반 수익률, 최대 낙폭, 매매 수, 지수 수익률."""
+    """전체·앞 절반·뒤 절반·구간별(FOLDS) 수익률, 최대 낙폭, 매매 수, 지수 수익률."""
     values = {point["date"]: point["value"] for point in book.series}
     days = [day for day in days if day in values]
-    if len(days) < 4:
+    if len(days) < FOLDS * 2:
         return {}
     middle = days[len(days) // 2]
 
@@ -86,8 +95,12 @@ def stats(book: Book, capital: float, index: dict[str, float], days: list[str]) 
         worst = min(worst, values[day] / level_peak - 1)
     index_ret = (lambda a, b: round(index[b] / index[a] - 1, 4) if index.get(a) and index.get(b) else None)
     trades = book.trades
+    bounds = _fold_bounds(days)
     return {
         "total": ret(capital, values[days[-1]]), "first": ret(capital, values[middle]), "second": ret(values[middle], values[days[-1]]),
+        "folds": [ret(capital if position == 0 else values[start], values[end]) for position, (start, end) in enumerate(bounds)],
+        "index_folds": [index_ret(start, end) for start, end in bounds],
+        "fold_ends": [end for _, end in bounds],
         "max_drawdown": round(worst, 4), "trades": len(trades), "sells": sum(1 for trade in trades if trade["action"] == "sell"),
         "index_total": index_ret(days[0], days[-1]), "index_first": index_ret(days[0], middle), "index_second": index_ret(middle, days[-1]),
         "start": days[0], "middle": middle, "end": days[-1],
@@ -178,15 +191,17 @@ def hedge_overlay(book: Book, capital: float, index_rows: list[dict[str, Any]], 
 def series_stats(points: list[dict[str, Any]], capital: float) -> dict[str, Any]:
     values = {point["date"]: point["value"] for point in points}
     days = sorted(values)
-    if len(days) < 4:
+    if len(days) < FOLDS * 2:
         return {}
     middle = days[len(days) // 2]
     peak, worst = 0.0, 0.0
     for day in days:
         peak = max(peak, values[day])
         worst = min(worst, values[day] / peak - 1)
+    bounds = _fold_bounds(days)
     return {"total": round(values[days[-1]] / capital - 1, 4), "first": round(values[middle] / capital - 1, 4),
-            "second": round(values[days[-1]] / values[middle] - 1, 4), "max_drawdown": round(worst, 4)}
+            "second": round(values[days[-1]] / values[middle] - 1, 4), "max_drawdown": round(worst, 4),
+            "folds": [round(values[end] / (capital if position == 0 else values[start]) - 1, 4) for position, (start, end) in enumerate(bounds)]}
 
 
 def hedge_study(book: Book, capital: float, index_rows: list[dict[str, Any]], inverse_rows: list[dict[str, Any]], market: str) -> dict[str, Any]:
@@ -207,17 +222,27 @@ def hedge_study(book: Book, capital: float, index_rows: list[dict[str, Any]], in
 
 
 def verdict(full: dict[str, Any], off: dict[str, Any]) -> str:
-    """규칙을 켰을 때(full)와 껐을 때(off): 두 기간 모두 켠 쪽이 나으면 도움, 모두 못하면 해로움, 아니면 엇갈림."""
+    """규칙을 켰을 때(full)와 껐을 때(off)를 구간별(FOLDS)로: 모든 구간에서 켠 쪽이 나으면 도움, 하나 빼고 나으면 대체로 도움,
+    반대면 해로움·대체로 해로움, 반반이면 엇갈림. 구간 자료가 없으면 앞·뒤 절반으로."""
     if not full or not off:
         return "계산 못 함"
-    first, second = full["first"] - off["first"], full["second"] - off["second"]
-    if abs(first) < 0.002 and abs(second) < 0.002:
+    if full.get("folds") and off.get("folds") and len(full["folds"]) == len(off["folds"]):
+        diffs = [a - b for a, b in zip(full["folds"], off["folds"])]
+    else:
+        diffs = [full["first"] - off["first"], full["second"] - off["second"]]
+    if all(abs(diff) < 0.002 for diff in diffs):
         return "차이 없음"
-    if first > 0 and second > 0:
-        return "도움(두 기간 모두)"
-    if first < 0 and second < 0:
-        return "해로움(두 기간 모두) → 빼기 검토"
-    return "엇갈림(판단 보류)"
+    wins, total = sum(1 for diff in diffs if diff > 0.002), len(diffs)
+    losses = sum(1 for diff in diffs if diff < -0.002)
+    if wins == total:
+        return f"도움({total}구간 모두)"
+    if losses == total:
+        return f"해로움({total}구간 모두) → 빼기 검토"
+    if total > 2 and wins == total - 1:
+        return f"대체로 도움({wins}/{total}구간)"
+    if total > 2 and losses == total - 1:
+        return f"대체로 해로움({losses}/{total}구간) → 빼기 검토"
+    return f"엇갈림({wins}/{total}구간 도움, 판단 보류)"
 
 
 def validate(series: dict[str, list[dict[str, Any]]], names: dict[str, str], index_rows: list[dict[str, Any]], market: str,
@@ -245,7 +270,7 @@ def validate(series: dict[str, list[dict[str, Any]]], names: dict[str, str], ind
     for label, options in EXPERIMENTS:
         result = run_variant(series, index_rows, snapshots, market, rules=full_rules, ctx_options=options)
         experiments.append({"label": label, "options": options, **result,
-                            "verdict": verdict(result, full).replace("도움", "바꾸면 나음").replace("해로움", "바꾸면 나쁨")})
+                            "verdict": verdict(result, full).replace(" → 빼기 검토", "").replace("도움", "바꾸면 나음").replace("해로움", "바꾸면 나쁨")})
     progress("기준값 고르는 중(앞 절반으로 고르고 뒤 절반으로 확인)")
 
     def tune(name: str, grid: tuple, current: float, make) -> dict[str, Any]:
@@ -271,9 +296,29 @@ def validate(series: dict[str, list[dict[str, Any]]], names: dict[str, str], ind
             "first_day": snapshots[0]["date"], "last_day": snapshots[-1]["date"]}
 
 
+VALIDATION_HISTORY_DAYS = 1150  # 달력 기준 약 3.1년 → 근거 점수용 130거래일을 빼면 약 2.5년을 검증(11-29: 1년 2구간은 기준값 판정이 뒤집혀 늘림)
+
+
+async def _long_candles(api: Any, symbol: str) -> list[dict[str, Any]]:
+    """검증용 약 3년치 일봉(시가·종가·거래량, 하루 캐시)."""
+    from datetime import date, timedelta
+
+    from .history import fetch_daily_candles
+
+    key = f"val:candles:v1:{symbol}:{date.today().isoformat()}"
+    cached = await get_json(key)
+    if cached is not None:
+        return cached
+    today = date.today()
+    candles = await fetch_daily_candles(api, symbol, today - timedelta(days=VALIDATION_HISTORY_DAYS), today)
+    slim = [{"date": row["date"], "open": row.get("open"), "close": row["close"], "volume": row.get("volume")} for row in candles if row.get("close")]
+    await set_json(key, slim, RESULT_TTL)
+    return slim
+
+
 def _key(market: str) -> str:
-    # v3: 기준을 11-29 운용(교체 끔·갭 끔·시장별 매도 기준)으로, 약세장 방식·근거 약화 기준 후보 추가
-    return f"val:result:v3:{market}:{datetime.now(KST).date().isoformat()}"
+    # v5: 자투리 돈이 매수 후보를 지우던 버그 고친 뒤(v4: 약 2.5년·4구간, v3: 11-29 운용 기준·약세장 방식·근거 약화 후보)
+    return f"val:result:v5:{market}:{datetime.now(KST).date().isoformat()}"
 
 
 async def get_validation(market: str) -> dict[str, Any] | None:
@@ -294,7 +339,7 @@ async def run_validation(api: Any, market: str) -> None:
         async def load(symbol: str) -> tuple[str, list[dict[str, Any]]]:
             async with semaphore:
                 try:
-                    return symbol, await _candles(api, symbol)
+                    return symbol, await _long_candles(api, symbol)
                 except Exception:
                     logger.exception("validation candles failed: %s", symbol)
                     return symbol, []
@@ -302,9 +347,9 @@ async def run_validation(api: Any, market: str) -> None:
         await set_json(key, {**state, "progress": "과거 주가를 모으는 중"}, RESULT_TTL)
         series = {symbol: rows for symbol, rows in await asyncio.gather(*(load(row["symbol"]) for row in universe)) if len(rows) > MIN_HISTORY}
         index_symbol, index_name = MARKET_GAUGES[market.upper()][0]
-        index_rows = await _candles(api, index_symbol)
+        index_rows = await _long_candles(api, index_symbol)
         try:
-            inverse_rows = await _candles(api, INVERSE_ETF[market.upper()][0])
+            inverse_rows = await _long_candles(api, INVERSE_ETF[market.upper()][0])
         except Exception:
             logger.exception("validation inverse ETF candles failed: %s", market)
             inverse_rows = []

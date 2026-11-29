@@ -1495,7 +1495,8 @@ class PortfolioRuleTest(unittest.IsolatedAsyncioTestCase):
         state = live_tick(state, portfolio, {"A": 111, "C": 100, "D": 50}, [{**snapshots[0], "items": snapshots[0]["items"] + [
             {"symbol": "D", "name": "디", "kind": "ai_pick", "evidence": 65}]}], "2026-11-26", "2026-11-26 09:05", *args, ctx=Context())
         self.assertEqual(state["reserve"], 0)  # 시장이 회복되면 남겨 둔 돈으로 추천 종목을 삼
-        self.assertEqual(state["held"]["D"]["shares"], 11_100)
+        self.assertEqual(state["held"]["D"]["shares"], 2_220)  # 남겨 둔 55.5만원을 5몫으로 나눠 그중 한 몫(11.1만원)으로 D
+        self.assertEqual(len(state["pending"]), 4)  # 나머지 4몫은 살 추천 종목이 더 나오면(지금은 D뿐) 삼
 
     def test_intraday_refresh_changes_portfolio_gently(self):
         from app.managed import live_tick
@@ -1672,6 +1673,27 @@ class PortfolioRuleTest(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(sum(len(item["description"]) + len(item["title"]) for item in fitted), notify.TOTAL_MAX)
         self.assertFalse(notify.enabled())  # 웹훅 주소가 없으면 보내지 않음
 
+    def test_page_assembled_from_web_files(self):
+        from app.api.routes import MARKET_TREND_PAGE, load_page
+
+        self.assertEqual(MARKET_TREND_PAGE, load_page())
+        self.assertNotIn("{{CSS}}", MARKET_TREND_PAGE)
+        self.assertNotIn("{{JS}}", MARKET_TREND_PAGE)
+        self.assertIn("function renderValidation", MARKET_TREND_PAGE)
+        self.assertIn(".sim-table", MARKET_TREND_PAGE)
+        self.assertTrue(MARKET_TREND_PAGE.lstrip().lower().startswith("<!doctype html>"))
+
+    def test_stock_history_line(self):
+        from app.stock_memory import USE_IN_DECISIONS, history_line
+
+        events = [{"type": "ai_pick", "day": "2026-11-10", "outcome": {"x5": -0.03}}, {"type": "ai_pick", "day": "2026-11-12", "outcome": {"x5": -0.01}},
+                  {"type": "risk", "day": "2026-11-13"}, {"type": "sell", "day": "2026-11-14"}, {"type": "ai_pick", "day": "2026-11-30"}]
+        line = history_line(events, "2026-11-20")
+        self.assertEqual(line, "최근 30일 AI 추천 2번(5일 뒤 지수 대비 평균 -2.0%p, 2건) · 위험 지정 1번 · 자동 운용 매도 1번")
+        self.assertEqual(history_line(events[:1], "2026-11-20"), "최근 30일 AI 추천 1번")  # 채점 1건이면 성적은 말하지 않음
+        self.assertIsNone(history_line(events, "2026-11-01"))  # 그 전엔 기록 없음(미래 정보 안 씀)
+        self.assertFalse(USE_IN_DECISIONS)  # 데이터를 모으는 동안은 꺼 둠
+
     def test_judgment_scorecard(self):
         from app.stock_memory import scorecard
 
@@ -1690,9 +1712,13 @@ class PortfolioRuleTest(unittest.IsolatedAsyncioTestCase):
 
         from app.validation import RULE_LABELS, TESTED_RULES, validate, verdict
 
-        self.assertEqual(verdict({"first": 0.05, "second": 0.02}, {"first": 0.01, "second": 0.01}), "도움(두 기간 모두)")
-        self.assertEqual(verdict({"first": -0.02, "second": -0.01}, {"first": 0.01, "second": 0.01}), "해로움(두 기간 모두) → 빼기 검토")
-        self.assertEqual(verdict({"first": 0.03, "second": -0.01}, {"first": 0.01, "second": 0.01}), "엇갈림(판단 보류)")
+        self.assertEqual(verdict({"first": 0.05, "second": 0.02}, {"first": 0.01, "second": 0.01}), "도움(2구간 모두)")
+        self.assertEqual(verdict({"first": -0.02, "second": -0.01}, {"first": 0.01, "second": 0.01}), "해로움(2구간 모두) → 빼기 검토")
+        self.assertTrue(verdict({"first": 0.03, "second": -0.01}, {"first": 0.01, "second": 0.01}).startswith("엇갈림"))
+        four = lambda *values: {"first": 0, "second": 0, "folds": list(values)}  # noqa: E731
+        self.assertEqual(verdict(four(0.1, 0.1, 0.1, -0.1), four(0, 0, 0, 0)), "대체로 도움(3/4구간)")
+        self.assertEqual(verdict(four(0.1, 0.1, 0.1, 0.1), four(0, 0, 0, 0)), "도움(4구간 모두)")
+        self.assertTrue(verdict(four(0.1, 0.1, -0.1, -0.1), four(0, 0, 0, 0)).startswith("엇갈림(2/4"))
         rng = random.Random(7)
         days = [day for offset in range(320) if (day := day_type(2025, 1, 1) + timedelta(days=offset)).weekday() < 5][:200]
 
@@ -1798,6 +1824,68 @@ class PortfolioRuleTest(unittest.IsolatedAsyncioTestCase):
         asyncio.run(scenario())
         self.assertEqual(len(calls), 1)
 
+    def test_halt_on_drawdown_and_resume(self):
+        from app.decision import Context
+        from app.managed import live_tick
+
+        portfolio = {"id": "p", "market": "KR", "source": "ai", "created_date": "2026-11-24", "capital": 1_000_000,
+                     "picks": [{"symbol": "A", "name": "A", "weight": 1.0}]}
+        snapshots = [{"date": "2026-11-24", "generated_at": "2026-11-24 16:00",
+                      "items": [{"symbol": "A", "name": "A", "kind": "ai_pick", "evidence": 70}, {"symbol": "B", "name": "B", "kind": "ai_pick", "evidence": 70}]}]
+        args = (0.0, 0.50, 0.05, False)  # 고점 대비 매도는 50%로 크게(비상 정지만 보려고)
+        ctx = Context(halt_drawdown=0.15)
+        state = live_tick({}, portfolio, {"A": 100, "B": 100}, snapshots, "2026-11-25", "2026-11-25 09:05", *args, ctx=ctx)
+        state = live_tick(state, portfolio, {"A": 84, "B": 100}, snapshots, "2026-11-25", "2026-11-25 10:00", *args, ctx=ctx)
+        self.assertTrue(state["halted"])  # −16%
+        self.assertIn("비상 정지", state["notices"][-1]["text"])
+        state = {**state, "pending": [50_000]}
+        state = live_tick(state, portfolio, {"A": 84, "B": 100}, snapshots, "2026-11-25", "2026-11-25 10:05", *args, ctx=ctx)
+        self.assertNotIn("B", state["held"])  # 정지 중엔 새로 안 삼
+        state = live_tick(state, portfolio, {"A": 92, "B": 100}, snapshots, "2026-11-26", "2026-11-26 10:00", *args, ctx=ctx)
+        self.assertFalse(state["halted"])  # −8%로 회복 → 재개
+        self.assertIn("해제", state["notices"][-1]["text"])
+
+    def test_split_and_abnormal_price(self):
+        from app.managed import check_prices
+
+        state = {"held": {"A": {"symbol": "A", "name": "에이", "shares": 10, "buy_price": 1000, "peak": 1100, "last_price": 1050,
+                                "last_price_day": "2026-11-24"},
+                          "B": {"symbol": "B", "name": "비", "shares": 5, "buy_price": 100, "peak": 100, "last_price": 100,
+                                "last_price_day": "2026-11-24"}}}
+        candles = {"A": [{"date": "2026-11-24", "close": 210}, {"date": "2026-11-25", "close": 215}],  # 1주 → 5주 분할 뒤 고친 일봉
+                   "B": [{"date": "2026-11-24", "close": 100}, {"date": "2026-11-25", "close": 160}]}  # 국장 하루 +60%는 자료 오류
+        fixed, suspicious = check_prices(state, candles, "2026-11-25", "KR", "2026-11-25 09:05")
+        self.assertEqual(fixed["held"]["A"]["shares"], 50)
+        self.assertAlmostEqual(fixed["held"]["A"]["buy_price"], 200)
+        self.assertAlmostEqual(fixed["held"]["A"]["peak"], 220)
+        self.assertEqual(suspicious, {"B"})
+        self.assertEqual(state["held"]["A"]["shares"], 10)  # 원래 장부는 그대로(새 사본)
+        odd = {"held": {"C": {**state["held"]["B"], "symbol": "C", "name": "씨", "last_price": 100}}}
+        _, odd_suspicious = check_prices(odd, {"C": [{"date": "2026-11-24", "close": 70}, {"date": "2026-11-25", "close": 71}]},
+                                         "2026-11-25", "KR", "2026-11-25 09:05")
+        self.assertEqual(odd_suspicious, {"C"})  # 1.43배는 분할 비율이 아님 → 거래 보류
+
+    def test_market_calendar(self):
+        from datetime import date, datetime
+
+        from app.briefing import KST
+        from app.managed_live import is_late, market_session, price_day
+        from app.market_calendar import close_time, is_early_close, is_trading_day, next_trading_day
+
+        self.assertFalse(is_trading_day("US", date(2026, 11, 26)))  # 추수감사절
+        self.assertTrue(is_early_close("US", date(2026, 11, 27)))  # 다음 날 13:00 조기 폐장
+        self.assertEqual(close_time("US", date(2026, 11, 27)).hour, 13)
+        self.assertFalse(is_trading_day("KR", date(2026, 12, 31)))  # 국장 연말 휴장
+        self.assertFalse(is_trading_day("KR", date(2026, 9, 25)))  # 추석
+        self.assertEqual(next_trading_day("KR", date(2026, 9, 23)).isoformat(), "2026-09-28")
+        at = lambda text: datetime.fromisoformat(text).replace(tzinfo=KST)  # noqa: E731
+        self.assertFalse(market_session("US", at("2026-11-26T23:40"))[0])  # 추수감사절 장 없음
+        self.assertTrue(market_session("US", at("2026-11-28T02:30"))[0])  # 11-27 뉴욕 12:30, 조기 폐장 전
+        self.assertFalse(market_session("US", at("2026-11-28T03:30"))[0])  # 뉴욕 13:30, 이미 마감
+        self.assertTrue(is_late("US", at("2026-11-28T02:05")))  # 조기 폐장일은 12:00부터 마감 무렵
+        self.assertFalse(is_late("US", at("2026-11-26T02:05")))  # 평소엔 15:00부터
+        self.assertEqual(price_day("KR", at("2026-09-28T08:00")), "2026-09-23")  # 추석 연휴 전 마지막 거래일
+
     def test_market_session_hours(self):
         from datetime import datetime
 
@@ -1841,6 +1929,72 @@ class PortfolioRuleTest(unittest.IsolatedAsyncioTestCase):
         themes = [{"kind": "trend", "name": "t", "sector_id": 1, "stocks": [{"symbol": "T0", "name": "t0", "evidence": {"score": 60}}]}]
         self.assertEqual(len(combined_picks(themes, ai)), 8)  # AI가 8개를 고르면 8개 모두
         self.assertEqual(len(combined_picks(themes, ai[:2])), 3)  # 적으면 테마로 채움(테마 후보가 있는 만큼, 최대 5)
+
+    def test_crumbs_do_not_block_buying(self):
+        from app.managed import live_tick
+
+        portfolio = {"id": "p", "market": "KR", "source": "ai", "created_date": "2026-11-20", "capital": 1_000_000,
+                     "picks": [{"symbol": "A", "name": "A", "weight": 1.0}]}
+        snapshots = [{"date": "2026-11-24", "generated_at": "2026-11-24 16:00", "items": [
+            {"symbol": "X", "name": "X", "kind": "ai_pick"}, {"symbol": "Y", "name": "Y", "kind": "ai_pick"}]}]
+        # 자투리 23원(무시) + 5만원(비싼 X는 1주도 못 사니 Y를 삼, X는 후보에 남김) + 50만원(X를 삼)
+        state = {"started": True, "cash": 550_023, "held": {}, "pending": [23, 50_000, 500_000], "used_snapshot": "2026-11-24 16:00",
+                 "series": [{"date": "2026-11-24", "value": 550_023}]}
+        state = live_tick(state, portfolio, {"X": 100_000, "Y": 100}, snapshots, "2026-11-25", "2026-11-25 09:05", 0.0, 0.10, 0.05, False)
+        self.assertEqual({symbol: item["shares"] for symbol, item in state["held"].items()}, {"Y": 500, "X": 5})
+        self.assertEqual(state["pending"], [])
+
+    def test_simple_strategy_reinvests_reserve(self):
+        from app.managed import live_tick
+
+        portfolio = {"id": "p", "market": "KR", "source": "ai", "created_date": "2026-11-20", "capital": 1_000_000,
+                     "picks": [{"symbol": "A", "name": "A", "weight": 1.0}]}
+        snapshots = [{"date": "2026-11-24", "generated_at": "2026-11-24 16:00", "items": [
+            {"symbol": symbol, "name": symbol, "kind": "ai_pick", "evidence": 70} for symbol in "BCDEF"]}]
+        # 판단 모듈이 약세장이라 남겨 둔 돈(reserve) 80만원을 물려받은 단순 방식 쌍둥이: 판단 모듈 없이(ctx 없음) 5몫으로 나눠 다시 투자
+        state = {"started": True, "cash": 800_000, "held": {}, "pending": [], "reserve": 800_000, "used_snapshot": "2026-11-24 16:00",
+                 "series": [{"date": "2026-11-24", "value": 800_000}]}
+        state = live_tick(state, portfolio, {symbol: 100 for symbol in "BCDEF"}, snapshots, "2026-11-25", "2026-11-25 09:05", 0.0, 0.10, 0.05, False)
+        self.assertEqual(state["reserve"], 0)
+        self.assertEqual({symbol: item["shares"] for symbol, item in state["held"].items()}, {symbol: 1600 for symbol in "BCDEF"})
+
+    async def test_ab_twins_copy_state(self):
+        import json
+        from unittest import mock
+
+        from app import virtual
+        from app.managed import plan_signature
+
+        fake = FakeRedis()
+        managed = {"rotate": False, "since": "2026-11-25", "run_id": "r1"}
+        items = [{"id": "aaaaaaaaaaaa", "name": "국장 AI", "market": "KR", "source": "ai", "created_date": "2026-11-15", "group": "g1", "managed": dict(managed)},
+                 {"id": "bbbbbbbbbbbb", "name": "국장 통합", "market": "KR", "source": "all", "created_date": "2026-11-15", "group": "g1",
+                  "managed": {**managed, "run_id": "r2"}}]
+        fake.data[virtual._key("alice")] = json.dumps(items)
+        ledger = {"run_id": "r1", "cash": 100_000, "held": {"A": {"shares": 10, "buy_price": 1000, "last_price": 1100}},
+                  "trades": [{"date": "2026-11-25"}], "plan": {"orders": []}, "notices": [{"time": "x", "text": "y"}]}
+        fake.data[virtual.ledger_key("alice", "aaaaaaaaaaaa")] = json.dumps(ledger)
+        with mock.patch.object(virtual, "redis", fake), \
+                mock.patch.object(virtual, "get_json", new=mock.AsyncMock(side_effect=lambda key: json.loads(fake.data[key]) if key in fake.data else None)):
+            twins = await virtual.create_ab_twins("alice")
+            again = await virtual.create_ab_twins("alice")
+        self.assertEqual(len(twins), 1)  # 장부가 없는 통합은 아직 안 나눔
+        self.assertEqual(again, [])  # 이미 나눈 것은 건너뜀
+        twin = twins[0]
+        self.assertEqual(twin["managed"]["strategy"], "simple")
+        self.assertNotEqual(twin["managed"]["run_id"], "r1")
+        self.assertEqual(twin["managed"]["ab"]["pair"], "aaaaaaaaaaaa")
+        self.assertAlmostEqual(twin["managed"]["ab"]["value"], 100_000 + 10 * 1100 * (1 - 0.0015), places=2)
+        self.assertTrue(twin["name"].endswith("단순 방식"))
+        self.assertNotEqual(twin["group"], "g1")  # 쌍둥이는 따로 묶음
+        saved = {item["id"]: item for item in json.loads(fake.data[virtual._key("alice")])}
+        self.assertEqual(saved["aaaaaaaaaaaa"]["managed"]["ab"]["pair"], twin["id"])
+        twin_ledger = json.loads(fake.data[virtual.ledger_key("alice", twin["id"])])
+        self.assertEqual((twin_ledger["held"], twin_ledger["cash"], twin_ledger["run_id"]), (ledger["held"], 100_000, twin["managed"]["run_id"]))
+        self.assertNotIn("plan", twin_ledger)
+        self.assertEqual(virtual.managed_strategy(twin), "simple")
+        self.assertEqual(virtual.managed_strategy(saved["aaaaaaaaaaaa"]), "decision")
+        self.assertNotEqual(plan_signature(0.12, False, "simple"), plan_signature(0.12, False, "decision"))
 
     async def test_set_rotate_keeps_ledger(self):
         import json

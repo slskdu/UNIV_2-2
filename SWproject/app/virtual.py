@@ -424,6 +424,52 @@ async def set_rotate(username: str, portfolio_id: str, rotate: bool) -> dict[str
     return target
 
 
+def ledger_value(ledger: dict[str, Any], cost: float = COST) -> float:
+    """장부의 지금 평가액(현금 + 보유 종목을 마지막 가격에 팔면 받을 금액)."""
+    return float(ledger.get("cash") or 0) + sum(item["shares"] * item.get("last_price", item["buy_price"]) * (1 - cost / 2)
+                                               for item in (ledger.get("held") or {}).values())
+
+
+async def create_ab_twins(username: str, suffix: str = " · 단순 방식") -> list[dict[str, Any]]:
+    """A/B 비교(11-29): 자동 운용 포트폴리오마다 지금 상태(보유·현금·기록) 그대로 복제한 '단순 방식' 쌍둥이를 만듭니다.
+    원본은 판단 모듈, 쌍둥이는 고점 대비 하락으로만 팔기. 둘 다 managed["ab"]에 나눈 날·그때 평가액·짝을 남겨 그 뒤 수익률을 비교합니다.
+    이미 나눈 포트폴리오는 건너뜁니다."""
+    items = await list_portfolios(username)
+    today = datetime.now(KST).strftime("%Y-%m-%d %H:%M")
+    twins, ledgers = [], {}
+    group_map: dict[str, str] = {}
+    for item in items:
+        managed = item.get("managed")
+        if not managed or managed.get("ab") or managed.get("strategy") == "simple":
+            continue
+        ledger = await get_json(ledger_key(username, item["id"]))
+        if not ledger or ledger.get("run_id") != managed.get("run_id"):
+            continue  # 장부가 아직 없으면(처음 계산 전) 나누지 않음
+        value = round(ledger_value(ledger), 2)
+        twin_id = uuid.uuid4().hex[:12]
+        run_id = uuid.uuid4().hex[:12]
+        if item.get("group") and item["group"] not in group_map:
+            group_map[item["group"]] = uuid.uuid4().hex[:8]
+        twin = json.loads(json.dumps(item, ensure_ascii=False))
+        twin.update(id=twin_id, name=clean_name(f"{item.get('name') or default_name(item['market'], item['source'], date.fromisoformat(item['created_date']))}{suffix}"),
+                    group=group_map.get(item.get("group")) if item.get("group") else None)
+        twin["managed"] = {**managed, "strategy": "simple", "run_id": run_id, "since": today[:10],
+                           "ab": {"date": today, "value": value, "pair": item["id"], "role": "simple"}}
+        managed["ab"] = {"date": today, "value": value, "pair": twin_id, "role": "decision"}
+        twin_ledger = {**json.loads(json.dumps(ledger, ensure_ascii=False)), "run_id": run_id, "notices": [], "updated_at": None}
+        twin_ledger.pop("plan", None)  # 예약은 단순 방식 기준으로 다시 만듦
+        twins.append(twin)
+        ledgers[twin_id] = twin_ledger
+    if not twins:
+        return []
+    if len(items) + len(twins) > MAX_PORTFOLIOS:
+        raise ValueError(f"가상 포트폴리오는 {MAX_PORTFOLIOS}개까지입니다.")
+    for twin_id, ledger in ledgers.items():
+        await redis.set(ledger_key(username, twin_id), json.dumps(ledger, ensure_ascii=False))
+    await redis.set(_key(username), json.dumps(items + twins, ensure_ascii=False))
+    return twins
+
+
 async def delete_portfolio(username: str, portfolio_id: str) -> None:
     items = [item for item in await list_portfolios(username) if item["id"] != portfolio_id]
     await redis.set(_key(username), json.dumps(items, ensure_ascii=False))
@@ -532,6 +578,11 @@ def ledger_key(username: str, portfolio_id: str) -> str:
     return f"vp:ledger:v1:{username}:{portfolio_id}"
 
 
+def managed_strategy(portfolio: dict[str, Any]) -> str:
+    """자동 운용 방식: "decision" = 판단 모듈(시장·추천·AI 점검), "simple" = 고점 대비 하락으로만 팔기(11-29 A/B 비교용 쌍둥이)."""
+    return (portfolio.get("managed") or {}).get("strategy") or "decision"
+
+
 def managed_params(portfolio: dict[str, Any]) -> tuple[float, bool]:
     """자동 운용의 (고점 대비 매도 기준, 새 추천 교체). 매도 기준은 시장별(MANAGED_TRAIL: 국장 12%·미장 10%)."""
     trail = MANAGED_TRAIL.get(portfolio["market"].upper(), (portfolio.get("rules") or {}).get("trail") or TRAIL_DROP)
@@ -539,10 +590,11 @@ def managed_params(portfolio: dict[str, Any]) -> tuple[float, bool]:
 
 
 async def replay_managed(fetch, portfolio: dict[str, Any], prices: dict[str, list[dict[str, Any]]], index_symbol: str,
-                         history: list[dict[str, Any]], last_day: str, decide: bool = True) -> dict[str, Any] | None:
+                         history: list[dict[str, Any]], last_day: str, decide: bool | None = None) -> dict[str, Any] | None:
     """일봉으로 다시 계산(새로 살 종목의 가격이 필요하면 fetch(symbols)로 받아 prices에 넣고 다시). 실패하면 None.
     decide=False면 판단 모듈 없이(매도 신호 고점 대비 −10%·교체만) — 비교용."""
     trail, rotate = managed_params(portfolio)
+    decide = managed_strategy(portfolio) != "simple" if decide is None else decide
     for _ in range(30):
         run = simulate_managed(portfolio, prices, prices.get(index_symbol, []), history, last_day, COST, trail, TRAIL_ARM, rotate, decide=decide)
         if not run.get("missing"):
@@ -583,7 +635,8 @@ def evaluate_managed(portfolio: dict[str, Any], prices: dict[str, list[dict[str,
         run = book_view(ledger, cost, prices, end)
     else:
         trail, rotate = managed_params(portfolio)
-        run = simulate_managed(portfolio, prices, index_candles, snapshots, end, cost, trail, TRAIL_ARM, rotate, decide=True)
+        run = simulate_managed(portfolio, prices, index_candles, snapshots, end, cost, trail, TRAIL_ARM, rotate,
+                               decide=managed_strategy(portfolio) != "simple")
         if run.get("missing"):
             return run
     capital = portfolio["capital"]
@@ -612,6 +665,7 @@ def evaluate_managed(portfolio: dict[str, Any], prices: dict[str, list[dict[str,
         **portfolio, "status": "finished" if finished else "active", "live": live, "holdings": holdings + run["closed"],
         "series": series, "trades": run["trades"], "cash_left": run["cash"], "waiting_cash": run["pending_cash"],
         "reserve_cash": run.get("reserve_cash", 0), "plan": run.get("plan"), "trail": trail,
+        "halted": run.get("halted", False), "notices": run.get("notices", []), "peak_value": run.get("peak_value"),
         "value": value, "profit": round(value - capital, 2), "return": round(value / capital - 1, 4),
         "index_value": series[-1]["index_value"],
         "index_return": round(series[-1]["index_value"] / capital - 1, 4) if series[-1]["index_value"] else None,

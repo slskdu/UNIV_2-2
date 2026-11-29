@@ -1,0 +1,32 @@
+# SWproject 테스트: SWproject를 바꿔 올리거나 PR을 열면 자동으로 단위 테스트를 돌립니다.
+# 실제 토스·AI 키는 쓰지 않습니다(테스트는 가짜 값과 가짜 Redis로 동작).
+name: SWproject tests
+
+on:
+  push:
+    paths: ["SWproject/**", ".github/workflows/swproject-tests.yml"]
+  pull_request:
+    paths: ["SWproject/**", ".github/workflows/swproject-tests.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: SWproject
+    env:
+      TOSS_CLIENT_ID: test-id
+      TOSS_CLIENT_SECRET: test-secret
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: SWproject/requirements.txt
+      - run: pip install -r requirements.txt
+      - run: python -m unittest discover -s tests -v

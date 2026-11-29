@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="ko">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Market Trend</title>
+    <style>{{CSS}}</style>
+</head>
+<body>
+    <main>
+        <header>
+            <div><h1>Market Trend</h1><div class="subtitle">토스증권 랭킹 데이터</div></div>
+            <div class="toolbar"><span id="updated">불러오는 중...</span><button id="refresh">새로고침</button></div>
+        </header>
+        <nav class="view-tabs" aria-label="보기 선택">
+            <button class="view-tab active" data-view-target="briefing">시장 분석</button>
+            <button class="view-tab" data-view-target="ranking">시장 랭킹</button>
+            <button class="view-tab" data-view-target="sector">분야 흐름·기사</button>
+            <button class="view-tab" data-view-target="history">기간별 주가 흐름</button>
+            <button class="view-tab" data-view-target="recommend">AI분석</button>
+            <button class="view-tab" data-view-target="account">내 계좌</button>
+            <button class="view-tab" data-view-target="virtual">가상 투자</button>
+        </nav>
+        <section class="panel" id="briefing-panel" data-view="briefing" style="margin-bottom: 18px;">
+            <div class="section-head">
+                <div><h2 class="section-title">시장 분석 <span class="code" id="briefing-updated"></span></h2><div class="subtitle">지수 흐름 · 분야 흐름 · 기사 논조 · 랭킹 표본을 종합한 해석입니다.</div></div>
+                <div class="form-row"><select id="briefing-market" aria-label="분석 시장"><option value="all">통합(비교)</option><option value="kr" selected>국장</option><option value="us">미장</option></select><button id="briefing-refresh" type="button">다시 분석</button></div>
+            </div>
+            <div class="pad" id="briefing-body"><p class="empty">시장 분석을 불러오는 중입니다. 10초쯤 걸립니다.</p></div>
+        </section>
+        <section class="panel" id="virtual-panel" data-view="virtual" hidden style="margin-bottom: 18px;">
+            <div class="section-head">
+                <div><h2 class="section-title">가상 투자</h2><div class="subtitle">가상의 돈으로 추천대로 투자했다면 어떻게 됐을지(과거), 앞으로 어떻게 되는지(오늘부터) 금액으로 보여 줍니다. 실제 주문은 나가지 않습니다.</div></div>
+            </div>
+            <div class="pad" id="virtual-body">
+                <div class="briefing-card"><h4>① 과거로 가상 투자해 보기</h4>
+                    <p class="analysis-meta" style="text-align:left;margin:0 0 8px">정한 금액으로, 과거 날짜마다 근거 점수 상위 종목을 같은 금액씩 정수 주로 사고 보유 기간이 지나면 팔아 다시 샀다면 얼마가 됐을지 계산합니다(시뮬레이션과 같은 규칙, 거래 비용 차감).</p>
+                    <div class="order-form"><select id="vb-market" aria-label="시장"><option value="kr">국장</option><option value="us">미장</option></select><input id="vb-capital" type="number" min="100000" step="100000" value="10000000" aria-label="시작 금액(원)" style="width:150px"><span class="code">원</span><select id="vb-horizon" aria-label="보유 기간"><option value="20">20거래일마다 교체</option><option value="5">5거래일마다 교체</option></select><select id="vb-top" aria-label="종목 수"><option value="5">5종목</option><option value="3">3종목</option><option value="10">10종목</option></select><label class="code"><input id="vb-signals" type="checkbox" checked> 매도 신호 따르기(고점 대비 −10%)</label><select id="vb-months" aria-label="기간"><option value="12">최근 1년</option><option value="6">최근 6개월</option><option value="3">최근 3개월</option></select><button type="button" data-virtual-action="backtest">가상 투자 실행</button></div>
+                    <div id="vb-result"></div></div>
+                <div class="briefing-card" style="margin-top:12px"><h4>② 오늘부터 추천대로 가상 투자</h4>
+                    <p class="analysis-meta" style="text-align:left;margin:0 0 8px">AI분석 탭의 지금 추천 종목을 같은 금액씩 <strong>다음 거래일 시가</strong>에 산 것으로 치고, 종료일 종가까지 매일 평가합니다. 같은 돈을 지수에 넣었을 때와 비교합니다.</p>
+                    <div id="vp-form"></div><div id="vp-list"></div></div>
+                <div class="briefing-card" style="margin-top:12px"><h4>③ 판단 성적표</h4>
+                    <p class="analysis-meta" style="text-align:left;margin:0 0 8px">AI 추천·위험 지정·AI 점검·자동 운용 매매가 그 뒤 실제로 맞았는지 봅니다. 사거나 추천한 것은 그 뒤 지수보다 나았으면, 팔거나 위험·매도 의견을 낸 것은 지수보다 못했으면 '맞음'으로 셉니다. 장이 끝난 뒤 하루 한 번 채점합니다.</p>
+                    <div class="order-form"><select id="sc-market" aria-label="시장"><option value="kr">국장</option><option value="us">미장</option></select><select id="sc-horizon" aria-label="기간"><option value="5">판단 뒤 5거래일</option><option value="1">1거래일</option><option value="20">20거래일</option></select><button type="button" data-virtual-action="scorecard">성적표 보기</button></div>
+                    <div id="sc-result"></div></div>
+                <div class="briefing-card" style="margin-top:12px"><h4>④ 판단 모듈 검증 (walk-forward)</h4>
+                    <p class="analysis-meta" style="text-align:left;margin:0 0 8px">자동 운용 규칙을 과거 약 1년에 그대로 돌려, 규칙을 하나씩 껐을 때와 비교합니다. 기간을 앞·뒤 절반으로 나눠 <strong>두 기간 모두</strong> 도움이 된 규칙만 "도움"으로 봅니다. 기준값은 앞 절반에서 고르고 뒤 절반에서 확인합니다. 몇 분 걸리고 하루 한 번 계산합니다.</p>
+                    <div class="order-form"><select id="val-market" aria-label="시장"><option value="kr">국장</option><option value="us">미장</option></select><button type="button" data-virtual-action="validate">검증 실행 / 결과 보기</button></div>
+                    <div id="val-result"></div></div>
+            </div>
+        </section>
+        <section class="panel" id="account-panel" data-view="account" hidden style="margin-bottom: 18px;">
+            <div class="section-head">
+                <div><h2 class="section-title">내 계좌 <span class="code" id="account-updated"></span></h2><div class="subtitle">토스증권 계좌의 보유 종목·주문 가능 금액, 매수·매도 주문, 보유·관심 종목 현황입니다.</div></div>
+                <div class="form-row"><button id="account-refresh" type="button">새로고침</button></div>
+            </div>
+            <div class="pad" id="account-body"><p class="empty">탭을 열면 계좌를 불러옵니다.</p></div>
+        </section>
+        <section class="panel" id="recommend-panel" data-view="recommend" hidden style="margin-bottom: 18px;">
+            <div class="section-head">
+                <div><h2 class="section-title">AI 분석 · 추천과 위험 <span class="code" id="recommend-updated"></span></h2><div class="subtitle">시장 분석 결과(분야 흐름 · 기사 논조 · 종목 주가 흐름)로 추천 테마·종목과 위험 테마·종목을 고르고, AI가 분석해 고른 종목을 근거와 함께 보여 줍니다.</div></div>
+                <div class="form-row"><select id="recommend-market" aria-label="추천 시장"><option value="kr" selected>국장</option><option value="us">미장</option></select><button id="recommend-refresh" type="button">다시 계산</button></div>
+            </div>
+            <div class="pad" id="recommend-body"><p class="empty">탭을 열면 분석을 시작합니다.</p></div>
+        </section>
+        <nav class="tabs market-tabs" data-view="ranking" aria-label="시장 선택">
+            <button class="tab market-tab active" data-market="all">통합</button>
+            <button class="tab market-tab" data-market="kr">국장</button>
+            <button class="tab market-tab" data-market="us">미장</button>
+        </nav>
+        <nav class="tabs" data-view="ranking" aria-label="랭킹 종류">
+            <button class="tab active" data-kind="rising">상승률</button>
+            <button class="tab" data-kind="falling">하락률</button>
+            <button class="tab" data-kind="trading_value">거래대금</button>
+        </nav>
+        <section class="analysis" data-view="ranking" aria-live="polite">
+            <article class="analysis-card hot"><h2>현재 강세 분야</h2><div id="hot-sectors" class="analysis-list"><div class="empty">분석 중...</div></div></article>
+            <article class="analysis-card caution"><h2>주의 분야</h2><div id="caution-sectors" class="analysis-list"><div class="empty">분석 중...</div></div></article>
+            <div id="analysis-note" class="analysis-note"></div>
+        </section>
+        <section class="panel" data-view="ranking" style="margin-bottom: 18px;"><div class="table-wrap"><table class="ranking-table">
+            <thead><tr><th>시장</th><th>순위</th><th>종목명</th><th>종목코드</th><th>분야</th><th>현재가</th><th>등락률</th><th>거래량</th><th>거래대금</th></tr></thead>
+            <tbody id="rows"><tr><td colspan="9" class="empty">데이터를 불러오는 중입니다.</td></tr></tbody>
+        </table></div></section>
+        <section class="panel" id="history-panel" data-view="history" hidden style="margin-bottom: 18px;">
+            <div class="section-head">
+                <div><h2 class="section-title">기간별 주가 흐름</h2><div class="subtitle">아래 목록에서 종목을 누르면 바로 볼 수 있습니다. 목록에 없는 종목은 종목코드·티커로 조회합니다.</div></div>
+                <form id="history-form" class="form-row">
+                    <input id="history-symbol" type="text" value="KOSPI" maxlength="15" aria-label="종목코드 또는 티커">
+                    <input id="history-start" type="date" aria-label="시작일"><input id="history-end" type="date" aria-label="종료일">
+                    <button type="submit">조회</button>
+                    <button type="button" class="ghost range-button" data-days="30">30일</button><button type="button" class="ghost range-button" data-days="90">90일</button><button type="button" class="ghost range-button" data-days="180">180일</button><button type="button" class="ghost range-button" data-days="365">1년</button>
+                </form>
+            </div>
+            <div class="pad"><div id="quick-picks" style="margin-bottom: 14px;"></div><div id="history-result" class="empty">조회할 종목과 기간을 선택하세요.</div><div id="history-news"></div></div>
+        </section>
+        <section class="panel" id="sector-flow-panel" data-view="sector" hidden style="margin-bottom: 18px;">
+            <div class="section-head">
+                <div><h2 class="section-title">분야 흐름 <span class="code" id="flow-updated"></span></h2><div class="subtitle">토스증권 공식 섹터(대분류) 기준. 분야 행을 누르면 표 아래에 기사(호재/악재 분류)와 구성 종목이 열립니다.</div></div>
+                <div class="form-row"><select id="flow-market" aria-label="분야 흐름 시장"><option value="kr">국장</option><option value="us">미장</option></select>
+                <select id="news-days" aria-label="기사 기간"><option value="1">기사 1일</option><option value="7" selected>기사 7일</option><option value="30">기사 30일</option></select></div>
+            </div>
+            <div class="pad" style="padding-bottom: 6px;"><div id="flow-summary" class="signal">분야 흐름을 불러오는 중입니다.</div></div>
+            <div class="table-wrap"><table class="flow-table">
+                <thead><tr><th>분야</th><th>1일</th><th>1주</th><th title="장이 열린 날 기준 20일">20일</th><th title="장이 열린 날 기준 60일">60일</th><th>거래대금</th><th>흐름 단계</th></tr></thead>
+                <tbody id="flow-rows"><tr><td colspan="7" class="empty">불러오는 중입니다. 서버 시작 직후에는 10초쯤 걸립니다.</td></tr></tbody>
+            </table></div>
+            <div class="pad" id="sector-report"></div>
+        </section>
+        <section class="panel" data-view="ranking" style="margin-bottom: 18px;"><div class="table-wrap"><table class="sector-table">
+            <thead><tr><th>분야 순위</th><th>세부 분야</th><th>종목 수</th><th>평균 등락률</th><th>상승 비율</th><th>거래대금 비중</th><th>분야 점수</th><th>신호</th></tr></thead>
+            <tbody id="sector-rows"><tr><td colspan="8" class="empty">분야 분석을 불러오는 중입니다.</td></tr></tbody>
+        </table></div></section>
+    </main>
+    <script>{{JS}}</script>
+</body>
+</html>

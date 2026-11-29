@@ -247,6 +247,45 @@ async def market_scorecard(market: str, horizon: int = 5) -> dict[str, Any]:
             "first_day": min((event["day"] for event in events), default=None)}
 
 
+# --- AI에게 넘길 한 줄 요약(USE_IN_DECISIONS를 켜면 추천·AI 점검 프롬프트에 붙음) -----------------------------
+MIN_SAMPLES = 2  # 채점된 판단이 이보다 적으면 성적은 말하지 않음(우연일 수 있어)
+
+
+def history_line(events: list[dict[str, Any]], as_of: str, days: int = 30) -> str | None:
+    """예: '최근 30일 AI 추천 3번(5일 뒤 지수 대비 평균 −2.1%p, 2건) · 위험 지정 1번 · 자동 운용 매도 1번'. 기록이 없으면 None."""
+    summary = summarize(events, as_of, days)
+    counts = summary["counts"]
+    if not counts:
+        return None
+    parts = []
+    picks = counts.get("ai_pick", 0)
+    if picks:
+        graded = summary["ai_pick_samples"]
+        result = (f"(5일 뒤 지수 대비 평균 {summary['ai_pick_x5'] * 100:+.1f}%p, {graded}건)"
+                  if graded >= MIN_SAMPLES and summary["ai_pick_x5"] is not None else "")
+        parts.append(f"AI 추천 {picks}번{result}")
+    risks = counts.get("ai_risk", 0) + counts.get("risk", 0)
+    if risks:
+        parts.append(f"위험 지정 {risks}번")
+    if counts.get("review_sell"):
+        parts.append(f"AI 점검 매도 의견 {counts['review_sell']}번")
+    if counts.get("sell"):
+        parts.append(f"자동 운용 매도 {counts['sell']}번")
+    return f"최근 {days}일 " + " · ".join(parts) if parts else None
+
+
+async def history_lines(market: str, symbols: list[str], as_of: str) -> dict[str, str]:
+    """종목별 한 줄 요약. USE_IN_DECISIONS가 꺼져 있으면 빈 결과(지금은 데이터를 모으는 중)."""
+    if not USE_IN_DECISIONS:
+        return {}
+    out = {}
+    for symbol in dict.fromkeys(symbols):
+        line = history_line(await get_json(memory_key(market, symbol)) or [], as_of)
+        if line:
+            out[symbol] = line
+    return out
+
+
 # --- 요약(판단에 쓸 때) ---------------------------------------------------------------------------
 
 def summarize(events: list[dict[str, Any]], as_of: str, days: int = 30) -> dict[str, Any]:

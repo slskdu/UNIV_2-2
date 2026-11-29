@@ -89,8 +89,18 @@ docker compose -f docker-compose.prod.yml restart app     # .env만 바꿨을 �
 ```
 
 - 데이터(회원·가상 포트폴리오·추천 기록)는 `market-redis-data` 볼륨에 남습니다. `down`은 괜찮지만 **`down -v`는 데이터를 지웁니다.**
-- 백업: `docker exec market-redis redis-cli SAVE && docker cp market-redis:/data/dump.rdb ./backup-$(date +%F).rdb` (회원 정보·암호화된 토스 키가 들어 있으니 안전한 곳에 보관)
 - VM이 재부팅돼도 `restart: unless-stopped`라 자동으로 다시 켜집니다.
+- `.env`만 바꿨을 때 `restart`로는 env_file이 다시 안 읽힐 수 있으니 `up -d`(바뀐 설정으로 다시 만듦)를 쓰세요.
+
+### 백업과 복구(11-29)
+
+- **서버 안 백업:** `deploy/backup-redis.sh` → cron 매일 05:30 KST, `/home/ubuntu/backups/redis/redis-YYYY-MM-DD.rdb` 14일 보관(주인 ubuntu, 권한 600).
+- **서버 밖 사본:** PC에서 `deploy/pull-backup.ps1 -Server ubuntu@<서버IP> -Install` → Windows 작업 스케줄러 `MarketServerBackupPull`가 매일 12:00(PC가 꺼져 있었으면 켜진 뒤) 최신 백업을 `C:\backups\market-server\`로 받아 30일 보관.
+  백업에는 회원 비밀번호 해시·암호화된 토스 키가 들어 있으니 공유하지 마세요(서버 주소는 저장소에 남기지 않으려고 인자로 받음).
+- **새 서버로 복구:** 새 Ubuntu VM에 코드를 올리고 `.env`를 넣은 뒤(같은 `APP_SECRET_KEY`여야 저장된 토스 키를 풂)
+  `RESTORE=~/redis-YYYY-MM-DD.rdb bash deploy/install.sh` — 스왑·Docker·방화벽·복원·실행·백업 cron까지 한 번에.
+  복원은 백업을 볼륨에 넣고 AOF를 끈 채로 읽은 뒤 AOF를 켜서 다시 쓰는 방식(서버에서 임시 볼륨으로 시험: 키 4,366개·포트폴리오·장부 6개 그대로).
+  클라우드 보안 목록의 80·443·22, 토스 허용 IP(새 서버 IP), DNS(sslip.io면 주소가 바뀜 → `SITE_DOMAIN`·`ALLOWED_HOSTS`)는 따로 바꿔야 합니다.
 
 ## 6. (선택) PC의 데이터 옮기기
 

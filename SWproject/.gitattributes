@@ -1,0 +1,5 @@
+# 서버(리눅스)에서 실행하는 파일은 Windows에서 받아도 줄바꿈을 LF로 유지(CRLF면 bash가 깨짐)
+*.sh text eol=lf
+Caddyfile text eol=lf
+docker-compose*.yml text eol=lf
+Dockerfile text eol=lf

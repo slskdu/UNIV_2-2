@@ -530,6 +530,7 @@ async def ai_recommend(
         "종목의 r5·r20·r60은 5일·20일·60일 수익률, ma20은 주가가 20일 평균선 위/아래인지, mdd는 60일 고점 대비 최대 낙폭, "
         "vol은 하루 평균 변동폭, warn은 매수 유의사항이다. ev는 근거 점수(0~100, 50 중립: 이동평균 배열·52주 위치·모멘텀·RSI·"
         "거래량·변동성·낙폭·외국인·기관 수급·유의사항·기사 논조를 합친 값), plus·minus는 긍정·부정 근거 이름이다. "
+        "hist가 있으면 이 종목에 대한 최근 판단(추천·위험 지정·매도)과 그 뒤 지수 대비 성적이다: 추천했는데 계속 지수보다 못했다면 더 신중히 판단한다. "
         "추천 이유와 위험 근거에는 가능하면 plus·minus의 구체적 근거를 인용한다. event가 있는 종목은 그날 분할·분사·병합 같은 권리 변동이 있었을 수 있어 "
         "수익률·낙폭이 실제 손익과 다를 수 있으니, 그 수치만으로 위험하다고 단정하지 말고 쓸 때는 그 점을 밝힌다. "
         "기간은 '1개월·3개월'이나 '거래일' 대신 '20일·60일'처럼 일수로 쓴다. "
@@ -638,6 +639,13 @@ async def build_recommendations(api: TossApiClient, market: str) -> dict[str, An
             seen.add(stock["symbol"])
             risk_pool.append(((stock, theme_by_id[stock["theme_sector_id"]]), _pool_row(stock, theme_by_id[stock["theme_sector_id"]])))
     assign_stocks(themes)
+    # 종목별 판단 기록(app/stock_memory): USE_IN_DECISIONS를 켜면 AI가 과거 판단과 그 뒤 성적을 함께 봄(지금은 모으는 중이라 꺼짐)
+    from .stock_memory import history_lines
+
+    notes = await history_lines(market_country, [row["symbol"] for _, row in pool + risk_pool], datetime.now(KST).date().isoformat())
+    for _, row in pool + risk_pool:
+        if row["symbol"] in notes:
+            row["hist"] = notes[row["symbol"]]
 
     summary, method, ai_picks, ai_risk_picks = rule_summary(market_country, trend, rebound, risk), "rule", [], []
     if ai_enabled() and pool:

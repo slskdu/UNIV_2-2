@@ -23,6 +23,7 @@ from .briefing import KST, MARKET_GAUGES
 from .decision import RISK_KINDS, Context, ai_review, metrics, snapshot_info
 from .exit_signals import TRAIL_ARM
 from .managed import (
+    check_prices,
     execute_plan,
     live_tick,
     needed_symbols,
@@ -33,8 +34,9 @@ from .managed import (
     usable_snapshots,
 )
 from .redis_client import get_json, redis, set_json
+from .market_calendar import close_time, is_trading_day, previous_trading_day
 from .simulation import COST, market_is_weak
-from .stock_memory import events_from_history, events_from_review, events_from_trades, grade_market, safe_remember
+from .stock_memory import events_from_history, events_from_review, events_from_trades, grade_market, history_lines, safe_remember
 from .toss_api import TossApiClient, TossMaintenanceError
 from .virtual import (
     MANAGED_LOOKBACK_DAYS,
@@ -42,6 +44,7 @@ from .virtual import (
     ledger_key,
     list_portfolios,
     managed_params,
+    managed_strategy,
     replay_managed,
     session_close,
 )
@@ -51,34 +54,38 @@ logger = logging.getLogger(__name__)
 TICK_SECONDS = 5 * 60
 NEW_YORK = ZoneInfo("America/New_York")
 SESSIONS = {"KR": (KST, time(9, 0), time(15, 30)), "US": (NEW_YORK, time(9, 30), time(16, 0))}
-LATE_FROM = {"KR": time(14, 30), "US": time(15, 0)}  # 하루 한 번 보는 매도 기준은 이 시각 뒤(마감 무렵)에만
 REVIEW_TTL = 3 * 24 * 3600
+HALT_DRAWDOWN = 0.15  # 비상 정지: 포트폴리오 평가액이 최고점 대비 이만큼 빠지면 새 매수 정지(−10% 안으로 회복하면 다시)
 
 
 def market_session(market: str, now: datetime) -> tuple[bool, str]:
-    """(지금 정규장이 열려 있는지, 그 시장 기준 오늘 날짜). 주말은 닫힘, 공휴일은 오늘 봉이 없는 것으로 걸러 냅니다."""
-    zone, opens, closes = SESSIONS[market.upper()]
+    """(지금 정규장이 열려 있는지, 그 시장 기준 오늘 날짜). 주말·거래소 휴장일은 닫힘, 미국 조기 폐장일은 13:00까지(app/market_calendar).
+    달력이 틀려도 '오늘 봉이 없으면 거래 안 함'이 한 번 더 막습니다."""
+    zone, opens, _ = SESSIONS[market.upper()]
     local = now.astimezone(zone)
-    is_open = local.weekday() < 5 and opens <= local.time() < closes
-    return is_open, local.date().isoformat()
+    today = local.date()
+    is_open = is_trading_day(market, today) and opens <= local.time() < close_time(market, today)
+    return is_open, today.isoformat()
 
 
 def price_day(market: str, when: datetime) -> str:
-    """그 시각의 '현재가'가 속한 장 날짜(그 시장 기준): 장중·장 마감 뒤면 그날, 장 시작 전·주말이면 직전 평일.
+    """그 시각의 '현재가'가 속한 장 날짜(그 시장 기준): 장중·장 마감 뒤면 그날, 장 시작 전·휴장일이면 직전 거래일.
     판단 기록의 기준일로 씁니다(장 시작 전에 만든 추천의 가격은 전날 종가)."""
     zone, opens, _ = SESSIONS[market.upper()]
     local = when.astimezone(zone)
     day = local.date()
-    if not (day.weekday() < 5 and local.time() >= opens):
-        day -= timedelta(days=1)
-        while day.weekday() >= 5:
-            day -= timedelta(days=1)
-    return day.isoformat()
+    if is_trading_day(market, day) and local.time() >= opens:
+        return day.isoformat()
+    return previous_trading_day(market, day).isoformat()
 
 
 def is_late(market: str, now: datetime) -> bool:
+    """마감 1시간 전부터(국장 14:30, 미장 15:00 · 조기 폐장일은 12:00)."""
     zone = SESSIONS[market.upper()][0]
-    return now.astimezone(zone).time() >= LATE_FROM[market.upper()]
+    local = now.astimezone(zone)
+    closes = close_time(market, local.date())
+    late_from = (datetime.combine(local.date(), closes) - timedelta(hours=1)).time()
+    return local.time() >= late_from
 
 
 def review_key(market: str, day: str) -> str:
@@ -153,6 +160,13 @@ def review_positions(entries: list[dict[str, Any]], candles: dict[str, list[dict
     return positions
 
 
+async def attach_history(market: str, positions: list[dict[str, Any]], now: datetime) -> None:
+    lines = await history_lines(market, [position["symbol"] for position in positions], now.date().isoformat())
+    for position in positions:
+        if position["symbol"] in lines:
+            position["hist"] = lines[position["symbol"]]
+
+
 async def load_entries(api: TossApiClient, now: datetime, histories: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
     """운용 중인 자동 운용 포트폴리오와 장부(없으면 만들기)."""
     entries = []
@@ -202,10 +216,11 @@ async def tick_market(api: TossApiClient, market: str, entries: list[dict[str, A
     if review is None:
         # 그날 첫 확인: 보유 종목 전체를 AI가 한 번 점검(결과가 비어도 남겨 그날 다시 부르지 않음)
         positions = review_positions(entries, candles, latest, flows)
+        await attach_history(market, positions, now)  # 종목별 판단 기록 한 줄(USE_IN_DECISIONS를 켰을 때만)
         review = await ai_review(market.upper(), positions, weak)
         await set_json(review_key(market, day), review, REVIEW_TTL)
         await safe_remember(market, events_from_review(review, positions, now_text, day, weak))
-    ctx = Context(weak_market=weak, flows=flows, review=review, late=is_late(market, now),
+    ctx = Context(weak_market=weak, flows=flows, review=review, late=is_late(market, now), halt_drawdown=HALT_DRAWDOWN,
                   tech=lambda symbol: metrics([row["close"] for row in candles.get(symbol, [])]))
     # 예약 주문 체결용: 오늘 시가·전날 종가, 판단은 전날 종가까지의 흐름으로(예약을 만든 기준과 같게)
     opens = {symbol: {"open": rows[-1].get("open") or rows[-1]["close"], "prev_close": rows[-2]["close"] if len(rows) > 1 else None}
@@ -216,17 +231,25 @@ async def tick_market(api: TossApiClient, market: str, entries: list[dict[str, A
     for entry in entries:
         portfolio = entry["portfolio"]
         trail, rotate = managed_params(portfolio)
+        strategy = managed_strategy(portfolio)
+        # 단순 방식(A/B 비교용)은 판단 모듈 없이: 고점 대비 하락으로만 팔고, 판 돈으로 추천 순서대로 삼(비상 정지·분할 대응은 같음)
+        entry_ctx, entry_plan_ctx = (None, None) if strategy == "simple" else (ctx, plan_ctx)
         before = len(entry["ledger"].get("trades") or [])
+        # 분할·병합 반영, 믿기 어려운 가격의 종목은 이번 확인에서 빼기
+        entry["ledger"], suspicious = check_prices(entry["ledger"], candles, day, market, now_text)
+        entry_quotes = {symbol: price for symbol, price in quotes.items() if symbol not in suspicious}
+        entry_opens = {symbol: bar for symbol, bar in opens.items() if symbol not in suspicious}
         plan = entry["ledger"].get("plan")
         if plan and not plan.get("executed") and plan.get("for_day", day) <= day:
-            if plan.get("signature") != plan_signature(trail, rotate):
+            if plan.get("signature") != plan_signature(trail, rotate, strategy):
                 # 예약을 만든 뒤 설정이 바뀜(장이 열리기 전에 다시 만들 틈이 없었음): 옛 예약은 버리고 장중 판단에 맡김
                 logger.info("stale plan dropped: %s %s", portfolio["id"], plan.get("signature"))
                 entry["ledger"] = {**entry["ledger"], "plan": {**plan, "executed": True, "executed_at": now_text, "dropped": True, "orders": []}}
             else:
-                entry["ledger"] = {**entry["ledger"], **execute_plan(entry["ledger"], portfolio, opens, history, day, now_text, COST, trail,
-                                                                     TRAIL_ARM, rotate, plan_ctx)}
-        state = live_tick(entry["ledger"], portfolio, quotes, history, day, now_text, COST, trail, TRAIL_ARM, rotate, ctx)
+                entry["ledger"] = {**entry["ledger"], **execute_plan(entry["ledger"], portfolio, entry_opens, history, day, now_text, COST,
+                                                                     trail, TRAIL_ARM, rotate, entry_plan_ctx)}
+        state = live_tick(entry["ledger"], portfolio, entry_quotes, history, day, now_text, COST, trail, TRAIL_ARM, rotate, entry_ctx,
+                          halt_drawdown=HALT_DRAWDOWN)
         entry["ledger"] = {**entry["ledger"], **state, "updated_at": now_text,
                            "context": {"weak_market": weak, "late": ctx.late, "review_count": len(review)}}
         entry["changed"] = True
@@ -297,7 +320,7 @@ async def plan_market(api: TossApiClient, market: str, entries: list[dict[str, A
         plan = entry["ledger"].get("plan") or {}
         trail, rotate = managed_params(entry["portfolio"])
         if (plan and not plan.get("executed") and plan.get("for_day") == for_day and plan.get("based_on") == latest_id(entry["portfolio"])
-                and plan.get("signature") == plan_signature(trail, rotate)):
+                and plan.get("signature") == plan_signature(trail, rotate, managed_strategy(entry["portfolio"]))):
             continue  # 이미 최신 추천·지금 설정으로 만든 예약이 있음(설정이 바뀌었으면 다시 만듦)
         todo.append(entry)
     if not todo:
@@ -315,6 +338,7 @@ async def plan_market(api: TossApiClient, market: str, entries: list[dict[str, A
         # 다음 장 AI 점검을 장 마감 뒤에 미리(그 결과를 예약 매도에 넣고, 다음 장 첫 확인 때는 다시 부르지 않음)
         ready = [snapshot for snapshot in usable_snapshots(history, "all") if (snapshot.get("generated_at") or f"{snapshot['date']} 23:59") <= now_text]
         positions = review_positions(entries, candles, ready[-1] if ready else None, flows)
+        await attach_history(market, positions, now)  # 종목별 판단 기록 한 줄(USE_IN_DECISIONS를 켰을 때만)
         review = await ai_review(market.upper(), positions, weak)
         await set_json(review_key(market, for_day), review, REVIEW_TTL)
         # 장 마감 뒤 점검이라 가격은 그날 종가: 판단한 날은 마지막 장 날짜로 남깁니다
@@ -324,8 +348,9 @@ async def plan_market(api: TossApiClient, market: str, entries: list[dict[str, A
                   tech=lambda symbol: metrics([row["close"] for row in candles.get(symbol, [])]))
     for entry in todo:
         trail, rotate = managed_params(entry["portfolio"])
+        strategy = managed_strategy(entry["portfolio"])
         entry["ledger"]["plan"] = plan_orders(entry["ledger"], entry["portfolio"], closes, history, for_day, now_text, COST, trail,
-                                              TRAIL_ARM, rotate, ctx)
+                                              TRAIL_ARM, rotate, None if strategy == "simple" else ctx, strategy)
         entry["changed"] = True
     return len(todo)
 
