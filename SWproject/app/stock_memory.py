@@ -182,13 +182,14 @@ async def grade_market(api: Any, market: str, today: str, fetch=None) -> int:
 
     async def one(symbol: str) -> None:
         nonlocal graded
-        key = memory_key(market, symbol)
-        events = await get_json(key) or []
-        todo = [event for event in events if event["day"] >= oldest and event.get("price")
-                and any(f"d{horizon}" not in (event.get("outcome") or {}) for horizon in HORIZONS)]
-        if not todo:
-            return
+        # 종목 처리 전체를 2개씩만(11-30: 130종목을 한꺼번에 읽어 Redis 연결이 바닥나 같은 시각 자동 운용 확인이 실패했음)
         async with semaphore:
+            key = memory_key(market, symbol)
+            events = await get_json(key) or []
+            todo = [event for event in events if event["day"] >= oldest and event.get("price")
+                    and any(f"d{horizon}" not in (event.get("outcome") or {}) for horizon in HORIZONS)]
+            if not todo:
+                return
             try:
                 rows = await fetch(symbol, start, today)
             except TossMaintenanceError:
@@ -196,16 +197,16 @@ async def grade_market(api: Any, market: str, today: str, fetch=None) -> int:
             except Exception:
                 logger.exception("stock memory grade failed: %s", symbol)
                 return
-        closes = [(row["date"], row["close"]) for row in rows if row["date"] < today]  # 오늘 봉은 장중일 수 있어 빼고
-        changed = False
-        for event in todo:
-            outcome = outcome_for(event, closes, [item for item in index if item[0] < today])
-            if outcome != (event.get("outcome") or {}):
-                event["outcome"] = outcome
-                changed = True
-        if changed:
-            await redis.set(key, json.dumps(events, ensure_ascii=False))
-            graded += 1
+            closes = [(row["date"], row["close"]) for row in rows if row["date"] < today]  # 오늘 봉은 장중일 수 있어 빼고
+            changed = False
+            for event in todo:
+                outcome = outcome_for(event, closes, [item for item in index if item[0] < today])
+                if outcome != (event.get("outcome") or {}):
+                    event["outcome"] = outcome
+                    changed = True
+            if changed:
+                await redis.set(key, json.dumps(events, ensure_ascii=False))
+                graded += 1
 
     symbols = sorted(await redis.smembers(index_key(market)))
     await asyncio.gather(*(one(symbol) for symbol in symbols))

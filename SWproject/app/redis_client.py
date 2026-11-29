@@ -2,12 +2,15 @@ import asyncio
 import json
 from typing import Any, Awaitable, Callable
 
-from redis.asyncio import Redis
+from redis.asyncio import BlockingConnectionPool, Redis
 
 from .config import get_settings
 
 settings = get_settings()
-redis: Redis = Redis.from_url(settings.redis_url, decode_responses=True)
+# 연결이 모자라면 오류 대신 잠깐 기다림(11-30: 한꺼번에 몰린 요청에 'Too many connections'로 자동 운용 확인이 실패했음)
+REDIS_MAX_CONNECTIONS = 64
+redis: Redis = Redis(connection_pool=BlockingConnectionPool.from_url(
+    settings.redis_url, decode_responses=True, max_connections=REDIS_MAX_CONNECTIONS, timeout=10))
 
 CACHE_NAMES = ("rising", "falling", "trading_value")
 
