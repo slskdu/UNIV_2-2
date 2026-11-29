@@ -481,6 +481,17 @@ async def _compute_recommendations(api: TossApiClient, market: str) -> dict[str,
     return result
 
 
+@router.get("/stock-memory/scorecard")
+async def stock_memory_scorecard(market: Literal["kr", "us"] = Query("kr"), horizon: int = Query(5)):
+    """판단 성적표: AI 추천·위험 지정·AI 점검·자동 운용 매매가 그 뒤 지수보다 나았는지(종류별 적중률·평균). 10분 캐시."""
+    from ..stock_memory import HORIZONS, market_scorecard
+
+    if horizon not in HORIZONS:
+        raise HTTPException(status_code=422, detail="기간은 1·5·20거래일 중에서 고르세요.")
+
+    return await cached_json(f"stock:memory:scorecard:v1:{market}:{horizon}", 600, lambda: market_scorecard(market, horizon))
+
+
 @router.get("/stock-memory")
 async def stock_memory(market: Literal["kr", "us"] = Query("kr"), symbol: str = Query(..., min_length=1, max_length=20, pattern=r"^[A-Za-z0-9.\-]+$")):
     """한 종목에 대한 판단 기록(AI 추천·위험·점검·자동 운용 매매)과 판단 뒤 성적(1·5·20거래일, 지수 대비)."""
@@ -612,6 +623,36 @@ async def simulation_start(
     task = asyncio.create_task(run_simulation(_api(request), market, horizon, top))
     _simulation_tasks[task_key] = task
     task.add_done_callback(lambda _: _simulation_tasks.pop(task_key, None))
+    return {"status": "running", "progress": "시작했습니다"}
+
+
+_validation_tasks: dict[str, asyncio.Task] = {}
+
+
+@router.get("/validation")
+async def validation_status(market: Literal["kr", "us"] = Query("kr")):
+    """오늘 돌린 판단 모듈 검증 결과(또는 진행 상황). 아직 없으면 status=none."""
+    from ..validation import get_validation
+
+    return await get_validation(market) or {"status": "none"}
+
+
+@router.post("/validation")
+async def validation_start(request: Request, market: Literal["kr", "us"] = Query("kr"), x_toss_order: str = Header("")):
+    """판단 모듈 검증(walk-forward)을 시작합니다(몇 분, 백그라운드). 같은 날은 한 번만 계산합니다."""
+    from ..validation import get_validation, run_validation
+
+    if x_toss_order != "1":
+        raise HTTPException(status_code=403, detail="이 화면에서 보낸 요청만 받습니다.")
+    existing = await get_validation(market)
+    if existing and existing.get("status") in {"running", "done"}:
+        return existing
+    if market in _validation_tasks:
+        return {"status": "running", "progress": "계산 중"}
+    await enforce(request, "simulation")
+    task = asyncio.create_task(run_validation(_api(request), market))
+    _validation_tasks[market] = task
+    task.add_done_callback(lambda _: _validation_tasks.pop(market, None))
     return {"status": "running", "progress": "시작했습니다"}
 
 

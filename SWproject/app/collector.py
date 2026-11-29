@@ -4,7 +4,7 @@ import logging
 from .config import Settings
 from .redis_client import save_rankings
 from .sector_map import load_sector_map, sector_for
-from .toss_api import TossApiClient
+from .toss_api import TossApiClient, TossMaintenanceError
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +32,8 @@ async def collect_once(api: TossApiClient, settings: Settings) -> None:
                     duration,
                 )
                 logger.info("ranking collected: %s/%s (%s)", market, cache_name, ranking_type)
+            except TossMaintenanceError:
+                return  # 토스 점검 중: 쉬는 동안은 조용히 건너뜀(점검 시작 때 toss_api가 한 번만 로그)
             except Exception:
                 logger.exception("ranking collection failed: %s/%s", market, cache_name)
 

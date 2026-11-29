@@ -19,6 +19,7 @@ from ..virtual import (
     SOURCE_LABELS,
     change_end_date,
     set_managed,
+    set_rotate,
     create_portfolio,
     delete_portfolio,
     evaluate_portfolios,
@@ -171,13 +172,20 @@ class UpdateInput(BaseModel):
     end_date: date | None = None
     managed: bool | None = None
     rotate: bool = False
+    # 자동 운용 중 '새 추천 교체'만 켜고 끄기(장부는 그대로 이어짐)
+    set_rotate: bool | None = None
 
 
 @router.patch("/portfolios/{portfolio_id}", dependencies=checked_write)
 async def update(payload: UpdateInput, portfolio_id: str = Path(pattern=r"^[0-9a-f]{12}$"), user: dict = Depends(current_user)):
-    if payload.name is None and payload.end_date is None and payload.managed is None:
+    if payload.name is None and payload.end_date is None and payload.managed is None and payload.set_rotate is None:
         raise HTTPException(status_code=422, detail="바꿀 이름·종료일·자동 운용 중 하나를 넣으세요.")
     result = {}
+    if payload.set_rotate is not None:
+        try:
+            result["portfolio"] = await set_rotate(user["username"], portfolio_id, payload.set_rotate)
+        except LookupError as error:
+            raise HTTPException(status_code=404, detail=str(error)) from error
     if payload.managed is not None:
         try:
             result["portfolio"] = await set_managed(user["username"], portfolio_id, payload.managed, payload.rotate)

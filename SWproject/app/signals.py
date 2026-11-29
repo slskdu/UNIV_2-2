@@ -208,17 +208,24 @@ def news_factor(digest: dict[str, Any] | None) -> dict[str, Any] | None:
     return _factor("news", "기사 논조 혼재", value, 0, "호재·악재가 섞여 있습니다.")
 
 
-WARNINGS_TTL = 10 * 60
+WARNINGS_TTL = 30 * 60  # 매수 유의사항은 하루에 거의 바뀌지 않음(장중 30분 추천 갱신이 같은 값을 다시 씀)
+WARNINGS_SPACING_SECONDS = 0.25  # 실제 조회 사이 간격: 추천 계산 때 수십 종목이 한꺼번에 몰려 429가 나던 것(11-25)
 FLOWS_TTL = 6 * 60 * 60  # 투자자별 매매는 하루 한 번 바뀝니다
+_warnings_lock = asyncio.Lock()
 
 
 async def cached_warnings(api: TossApiClient, symbol: str) -> list[dict[str, Any]]:
-    """매수 유의사항 원본(10분 캐시). 토스 STOCK 그룹 한도(429)를 덜 쓰려고 화면들이 함께 씁니다."""
+    """매수 유의사항 원본(30분 캐시). 토스 STOCK 그룹 한도(429)를 덜 쓰려고 화면들이 함께 쓰고, 실제 조회는 줄을 세웁니다."""
     key = f"stock:warnings:v1:{symbol}"
     cached = await get_json(key)
     if cached is not None:
         return cached
-    warnings = await api.fetch_stock_warnings(symbol)
+    async with _warnings_lock:
+        cached = await get_json(key)  # 기다리는 사이 다른 요청이 받아 뒀으면 그대로
+        if cached is not None:
+            return cached
+        warnings = await api.fetch_stock_warnings(symbol)
+        await asyncio.sleep(WARNINGS_SPACING_SECONDS)
     await set_json(key, warnings, WARNINGS_TTL)
     return warnings
 

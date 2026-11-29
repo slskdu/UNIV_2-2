@@ -11,6 +11,8 @@ from typing import Any
 from .signals import rsi
 
 TRAIL_DROP = 0.10  # 최고 종가 대비 이만큼 빠지면 매도 고려
+# 자동 운용은 시장별로(11-29 판단 모듈 검증: 국장은 12%가 10%보다 앞·뒤 절반 모두 나았고, 미장은 10%가 가장 좋았음)
+MANAGED_TRAIL = {"KR": 0.12, "US": 0.10}
 TRAIL_ARM = 0.05  # 산 가격보다 이만큼 오른 적이 있어야 고점 대비 신호를 봅니다
 LOSS_WATCH = 0.10  # 산 가격 대비 이만큼 손실이면 주의
 PROFIT_WATCH = 0.20  # 이만큼 이익이고 RSI가 과열이면 이익 실현 고려(주의)
@@ -26,7 +28,7 @@ def _signal(level: str, key: str, label: str, text: str) -> dict[str, str]:
 
 
 def exit_signals(candles: list[dict[str, Any]], entry_price: float, entry_date: str | None = None,
-                 evidence_score: float | None = None) -> dict[str, Any]:
+                 evidence_score: float | None = None, trail: float = TRAIL_DROP) -> dict[str, Any]:
     """candles: 일봉(과거→최신, date·close·volume). 산 날(entry_date) 이후 최고 종가로 고점 대비 하락을 봅니다.
 
     산 날을 모르면(실제 계좌의 평균가 등) 최근 60일 최고 종가를 대신 씁니다.
@@ -42,9 +44,9 @@ def exit_signals(candles: list[dict[str, Any]], entry_price: float, entry_date: 
     from_peak = close / peak - 1
     signals: list[dict[str, str]] = []
 
-    if peak >= entry_price * (1 + TRAIL_ARM) and from_peak <= -TRAIL_DROP:
+    if peak >= entry_price * (1 + TRAIL_ARM) and from_peak <= -trail:
         signals.append(_signal("sell", "trail", "고점 대비 하락",
-                               f"산 뒤 최고 {peak:,.2f}에서 {from_peak * 100:.1f}% 내려왔습니다(기준 −{TRAIL_DROP * 100:.0f}%). 이익을 지키려면 파는 것을 고려하세요."))
+                               f"산 뒤 최고 {peak:,.2f}에서 {from_peak * 100:.1f}% 내려왔습니다(기준 −{trail * 100:.0f}%). 이익을 지키려면 파는 것을 고려하세요."))
     if gain <= -LOSS_WATCH:
         signals.append(_signal("watch", "loss", "손실 확대",
                                f"산 가격보다 {gain * 100:.1f}%입니다. 시뮬레이션에서는 바로 손절하면 반등을 놓쳐 평균적으로 손해였으니, 근거가 여전한지 확인하세요."))

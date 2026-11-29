@@ -1561,12 +1561,19 @@ class PortfolioRuleTest(unittest.IsolatedAsyncioTestCase):
         ctx = Context(review={"A": {"action": "sell", "reason": "근거 약화"}})
         plan = plan_orders(state, portfolio, {"A": 109, "C": 50}, snapshots, "2026-11-26", "2026-11-25 16:00", *args, ctx)
         self.assertEqual([(order["action"], order["symbol"]) for order in plan["orders"]], [("sell", "A"), ("buy", "C")])
-        self.assertEqual(plan["orders"][1]["limit"], 51.5)
+        self.assertNotIn("limit", plan["orders"][1])  # 갭 상승 건너뛰기는 11-29부터 끔(시가에 그대로 삼)
         self.assertEqual(state["held"]["A"]["shares"], 10_000)  # 예약만, 장부는 그대로
         state = {**state, "plan": plan}
-        # 다음 날 시가: A 108에 팔고, C가 52(전날 50 대비 +4%, 갭 상승)로 시작하면 사지 않고 그날은 쫓아 사지 않음
-        gap = execute_plan(state, portfolio, {"A": {"open": 108, "prev_close": 109}, "C": {"open": 52, "prev_close": 50}},
-                           snapshots, "2026-11-26", "2026-11-26 09:05", *args, Context())
+        opens_gap = {"A": {"open": 108, "prev_close": 109}, "C": {"open": 52, "prev_close": 50}}
+        default = execute_plan(state, portfolio, opens_gap, snapshots, "2026-11-26", "2026-11-26 09:05", *args, Context())
+        self.assertEqual(default["held"]["C"]["shares"], math.floor(1_080_000 / 52))  # 갭 상승이어도 시가에 삼
+        # 갭 상승 건너뛰기를 다시 켜면: C가 52(전날 50 대비 +4%)로 시작하면 사지 않고 그날은 쫓아 사지 않음
+        from unittest import mock
+
+        from app import managed
+
+        with mock.patch.object(managed, "GAP_SKIP", True):
+            gap = execute_plan(state, portfolio, opens_gap, snapshots, "2026-11-26", "2026-11-26 09:05", *args, Context())
         self.assertNotIn("A", gap["held"])
         self.assertNotIn("C", gap["held"])
         self.assertIn("C", gap["banned"])
@@ -1613,6 +1620,184 @@ class PortfolioRuleTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(summarize(graded, "2026-12-03")["ai_pick_x5"], 0.05)
         self.assertEqual(summarize(graded, "2026-11-25")["ai_pick_samples"], 0)  # 그날 판단은 아직 안 셈
 
+    def test_trade_frequency_limits(self):
+        from app.decision import Context
+        from app.managed import THEME_CAP, live_tick
+
+        args = (0.0, 0.10, 0.05, True)
+        portfolio = {"id": "p", "market": "KR", "source": "ai", "created_date": "2026-11-24", "capital": 1_000_000,
+                     "picks": [{"symbol": "A", "name": "A", "weight": 0.5}, {"symbol": "B", "name": "B", "weight": 0.5}]}
+        first = {"date": "2026-11-25", "generated_at": "2026-11-25 08:00", "items": [
+            {"symbol": "A", "name": "A", "kind": "ai_pick", "evidence": 70, "theme": "여행"},
+            {"symbol": "B", "name": "B", "kind": "ai_pick", "evidence": 70, "theme": "화장품"}]}
+        quotes = {symbol: 100 for symbol in "ABCDEF"}
+        state = live_tick({}, portfolio, quotes, [first], "2026-11-25", "2026-11-25 09:05", *args, ctx=Context())
+        # 같은 날 장중 갱신에서 B가 완전히 빠져도, 산 날이라 교체로 팔지 않음
+        noon = {**first, "generated_at": "2026-11-25 11:00", "items": [first["items"][0], {"symbol": "C", "name": "C", "kind": "ai_pick", "evidence": 70}]}
+        state = live_tick(state, portfolio, quotes, [first, noon], "2026-11-25", "2026-11-25 11:05", *args, ctx=Context())
+        self.assertIn("B", state["held"])
+        # 테마 쏠림: 판 돈으로 살 종목이 이미 큰 테마(여행)면 상한을 넘는 매수는 건너뜀
+        theme_ok = live_tick({**state, "pending": [300_000]}, portfolio, quotes,
+                             [{**noon, "generated_at": "2026-11-25 11:30", "items": [
+                                 {"symbol": "D", "name": "D", "kind": "ai_pick", "evidence": 70, "theme": "여행"},
+                                 {"symbol": "E", "name": "E", "kind": "ai_pick", "evidence": 65, "theme": "농업"}]}],
+                             "2026-11-25", "2026-11-25 11:35", 0.0, 0.10, 0.05, False, ctx=Context())
+        self.assertNotIn("D", theme_ok["held"])  # 여행 50만 + 30만 > 평가액의 40%
+        self.assertIn("E", theme_ok["held"])
+        self.assertEqual(THEME_CAP, 0.40)
+
+    def test_discord_report_formatting(self):
+        from app import notify
+
+        index = [{"date": "2026-11-24", "open": 100, "close": 100}, {"date": "2026-11-25", "open": 100, "close": 98}]
+        flow = {"sectors": [{"name": "여행", "rates": {"1d": 3.1}, "flow": "상승 지속"}, {"name": "전자부품", "rates": {"1d": -4.2}, "flow": "하락 지속"},
+                            {"name": "화장품", "rates": {"1d": 0.5}, "flow": "반등 전환"}]}
+        market = notify.market_embed("KR", "2026-11-25", "코스피", index, True, flow, "코스피 하락")
+        self.assertIn("코스피** 98.00 (-2.00%)", market["description"])
+        self.assertIn("약세장", market["description"])
+        self.assertIn("강한 분야: 여행 +3.1%", market["description"])
+        self.assertEqual(market["color"], notify.COLORS["down"])
+        portfolio = {"name": "국장 AI", "market": "KR", "currency": "KRW", "capital": 1_000_000, "created_date": "2026-11-23", "source": "ai"}
+        ledger = {"cash": 100_000, "reserve": 50_000, "held": {"A": {"shares": 9000, "buy_price": 100, "last_price": 101}},
+                  "series": [{"date": "2026-11-24", "value": 1_000_000}],
+                  "trades": [{"date": "2026-11-25", "time": "2026-11-25 10:05", "action": "sell", "name": "B", "shares": 1, "price": 1,
+                              "reason": "고점 대비 −10%", "return": -0.05}],
+                  "plan": {"for_day": "2026-11-26", "executed": False, "orders": [{"action": "buy", "name": "C", "reason": "추천"}]}}
+        embed = notify.portfolio_embed(portfolio, ledger, "2026-11-25", index)
+        self.assertIn("누적 **+0.76%** (지수 -2.00%, +2.76%p)", embed["description"])  # 10만 + 9000주×101×(1−0.0015)
+        self.assertIn("🔵 매도 B (-5.00%)", embed["description"])
+        self.assertIn("다음 장 예약(2026-11-26 시가)", embed["description"])
+        fitted = notify.fit_embeds([{"title": "t", "description": "x" * 5000}] * 12)
+        self.assertLessEqual(len(fitted), 10)
+        self.assertLessEqual(sum(len(item["description"]) + len(item["title"]) for item in fitted), notify.TOTAL_MAX)
+        self.assertFalse(notify.enabled())  # 웹훅 주소가 없으면 보내지 않음
+
+    def test_judgment_scorecard(self):
+        from app.stock_memory import scorecard
+
+        events = [{"type": "ai_pick", "outcome": {"d5": 0.03, "x5": 0.02}}, {"type": "ai_pick", "outcome": {"d5": -0.01, "x5": -0.02}},
+                  {"type": "ai_pick"}, {"type": "sell", "outcome": {"d5": -0.05, "x5": -0.04}}, {"type": "review_sell", "outcome": {"d5": 0.02, "x5": 0.01}}]
+        rows = {row["type"]: row for row in scorecard(events)}
+        self.assertEqual((rows["ai_pick"]["count"], rows["ai_pick"]["graded"], rows["ai_pick"]["hit_rate"]), (3, 2, 0.5))
+        self.assertEqual(rows["ai_pick"]["avg_excess"], 0.0)
+        self.assertEqual(rows["sell"]["hit_rate"], 1.0)  # 판 뒤 지수보다 더 빠졌으면 옳은 매도
+        self.assertEqual(rows["review_sell"]["hit_rate"], 0.0)  # 매도 의견 뒤 지수보다 나았으면 틀림
+        self.assertIsNone(rows["buy"]["hit_rate"])
+
+    def test_rule_validation_walk_forward(self):
+        import random
+        from datetime import date as day_type
+
+        from app.validation import RULE_LABELS, TESTED_RULES, validate, verdict
+
+        self.assertEqual(verdict({"first": 0.05, "second": 0.02}, {"first": 0.01, "second": 0.01}), "도움(두 기간 모두)")
+        self.assertEqual(verdict({"first": -0.02, "second": -0.01}, {"first": 0.01, "second": 0.01}), "해로움(두 기간 모두) → 빼기 검토")
+        self.assertEqual(verdict({"first": 0.03, "second": -0.01}, {"first": 0.01, "second": 0.01}), "엇갈림(판단 보류)")
+        rng = random.Random(7)
+        days = [day for offset in range(320) if (day := day_type(2025, 1, 1) + timedelta(days=offset)).weekday() < 5][:200]
+
+        def walk(drift: float) -> list[dict]:
+            price, rows = 100.0, []
+            for day in days:
+                opened = price * (1 + rng.uniform(-0.01, 0.01))
+                price = max(1.0, opened * (1 + drift + rng.uniform(-0.03, 0.03)))
+                rows.append({"date": day.isoformat(), "open": round(opened, 2), "close": round(price, 2), "volume": rng.randint(1000, 5000)})
+            return rows
+
+        series = {f"S{i:02d}": walk(rng.uniform(-0.002, 0.003)) for i in range(14)}
+        index = walk(0.0005)
+        inverse = [{**row, "open": round(20000 / row["open"], 2), "close": round(20000 / row["close"], 2)} for row in index]
+        result = validate(series, {symbol: symbol for symbol in series}, index, "KR", inverse_rows=inverse)
+        self.assertEqual([row["key"] for row in result["rows"]], ["full", "none", "rotate"])
+        self.assertEqual(len(result["hedge"]["rows"]), 6)  # 비중 3가지 × 최대 보유 2가지
+        self.assertEqual(result["hedge"]["symbol"], "114800")
+        self.assertEqual({rule["rule"] for rule in result["rules"]}, set(TESTED_RULES))
+        self.assertTrue(all(rule["label"] == RULE_LABELS[rule["rule"]] for rule in result["rules"]))
+        full = result["rows"][0]
+        self.assertTrue({"total", "first", "second", "max_drawdown", "trades", "index_total"} <= set(full))
+        self.assertAlmostEqual((1 + full["first"]) * (1 + full["second"]) - 1, full["total"], places=3)  # 앞·뒤 절반이 이어짐
+        self.assertEqual([tune["name"] for tune in result["tuning"]], ["고점 대비 하락폭", "최소 근거 점수"])
+
+    def test_inverse_hedge_overlay(self):
+        from app.managed import Book
+        from app.validation import hedge_overlay
+
+        days = [f"2026-{1 + offset // 28:02d}-{1 + offset % 28:02d}" for offset in range(100)]
+        # 지수: 70일 동안 오르다가 30일 동안 매일 1%씩 하락 → 60·20일선 아래로
+        index, level = [], 100.0
+        for position, day in enumerate(days):
+            level *= 1.002 if position < 70 else 0.99
+            index.append({"date": day, "open": level, "close": level})
+        inverse = [{"date": row["date"], "open": 10000 / row["open"], "close": 10000 / row["close"]} for row in index]
+        book = Book({"source": "ai", "picks": [], "capital": 1_000_000}, 0.0, 0.10, 0.05, False)
+        book.series = [{"date": day, "value": 1_000_000, "cash": 1_000_000} for day in days]  # 기본 운용은 현금만
+        points, extra = hedge_overlay(book, 1_000_000, index, inverse, 0.3, 60, cost=0.0)
+        self.assertGreater(extra["hedge_trades"], 0)
+        self.assertGreater(points[-1]["value"], 1_000_000)  # 하락장에서 인버스가 벌어 줌
+        self.assertLess(points[-1]["value"], 1_000_000 * 1.3)  # 30%만 넣었으니 이익도 그만큼
+        _, short_hold = hedge_overlay(book, 1_000_000, index, inverse, 0.3, 5, cost=0.0)
+        self.assertLessEqual(short_hold["hedged_days"], 5)  # 최대 보유 뒤에는 20일선 위로 올라오기 전까지 다시 안 들어감
+
+    def test_managed_trail_by_market(self):
+        from app.exit_signals import exit_signals
+        from app.virtual import managed_params
+
+        self.assertEqual(managed_params({"market": "KR", "rules": {"trail": 0.10}, "managed": {"rotate": False}}), (0.12, False))
+        self.assertEqual(managed_params({"market": "US", "rules": None, "managed": {"rotate": True}}), (0.10, True))
+        candles = [{"date": f"2026-11-{day:02d}", "close": close} for day, close in zip(range(2, 6), [100, 120, 108, 107])]
+        self.assertEqual(exit_signals(candles, 100, "2026-11-02")["level"], "sell")  # 고점 120 대비 −10.8% → 10% 기준이면 매도
+        self.assertNotEqual(exit_signals(candles, 100, "2026-11-02", trail=0.12)["level"], "sell")  # 국장 12% 기준이면 아직
+
+    def test_weak_market_target_exposure(self):
+        from app.decision import Context
+        from app.managed import Book
+
+        book = Book({"source": "ai", "picks": [], "capital": 1_000_000}, 0.0, 0.10, 0.05, False)
+        book.cash = 600_000
+        book.held = {"A": {"symbol": "A", "shares": 4000, "buy_price": 100, "last_price": 100, "peak": 100}}  # 주식 40만 / 전체 100만
+        half = Context(weak_market=True)
+        self.assertEqual(book._budget(200_000, half), 100_000)  # 지금 방식: 살 때마다 절반
+        target = Context(weak_market=True, weak_mode="target", weak_target=0.5)
+        book.reserve = 0
+        self.assertEqual(book._budget(200_000, target), 100_000)  # 50%까지 10만만 더
+        book.held["A"]["shares"] = 6000  # 주식 60만(이미 50% 넘음)
+        book.cash = 400_000
+        self.assertEqual(book._budget(200_000, target), 0)
+        self.assertEqual(book._budget(200_000, Context(weak_market=False, weak_mode="target")), 200_000)  # 약세장 아니면 다 씀
+
+    def test_plan_signature_and_toss_maintenance(self):
+        import asyncio
+        from unittest import mock
+
+        import httpx
+
+        from app.managed import plan_signature
+        from app.toss_api import TossApiClient, TossMaintenanceError
+
+        self.assertNotEqual(plan_signature(0.12, False), plan_signature(0.12, True))  # 교체를 바꾸면 예약을 다시 만듦
+        self.assertNotEqual(plan_signature(0.12, False), plan_signature(0.10, False))
+        settings = mock.Mock(toss_api_base_url="https://example.test", http_timeout_seconds=5)
+        with mock.patch("app.toss_api.TossTokenManager"):
+            api = TossApiClient(settings)
+        api.token_manager.get_access_token = mock.AsyncMock(return_value="t")
+        calls = []
+
+        async def fake_get(*args, **kwargs):
+            calls.append(args)
+            return httpx.Response(500, text='{"error":{"code":"maintenance","message":"점검 중입니다."}}')
+
+        api.client.get = fake_get
+
+        async def scenario():
+            with self.assertRaises(TossMaintenanceError):
+                await api._get_result("/api/v1/sectors")
+            with self.assertRaises(TossMaintenanceError):  # 쉬는 동안은 요청을 보내지 않음
+                await api._get_result("/api/v1/sectors")
+            await api.client.aclose()
+
+        asyncio.run(scenario())
+        self.assertEqual(len(calls), 1)
+
     def test_market_session_hours(self):
         from datetime import datetime
 
@@ -1656,6 +1841,28 @@ class PortfolioRuleTest(unittest.IsolatedAsyncioTestCase):
         themes = [{"kind": "trend", "name": "t", "sector_id": 1, "stocks": [{"symbol": "T0", "name": "t0", "evidence": {"score": 60}}]}]
         self.assertEqual(len(combined_picks(themes, ai)), 8)  # AI가 8개를 고르면 8개 모두
         self.assertEqual(len(combined_picks(themes, ai[:2])), 3)  # 적으면 테마로 채움(테마 후보가 있는 만큼, 최대 5)
+
+    async def test_set_rotate_keeps_ledger(self):
+        import json
+        from unittest import mock
+
+        from app import virtual
+
+        fake = FakeRedis()
+        managed = {"rotate": True, "since": "2026-11-25", "run_id": "r1"}
+        items = [{"id": "aaaaaaaaaaaa", "group": "g1", "managed": dict(managed)}, {"id": "bbbbbbbbbbbb", "group": "g1", "managed": {**managed, "run_id": "r2"}},
+                 {"id": "cccccccccccc", "group": None, "managed": {**managed, "run_id": "r3"}}]
+        fake.data[virtual._key("alice")] = json.dumps(items)
+        fake.data[virtual.ledger_key("alice", "aaaaaaaaaaaa")] = "{}"
+        with mock.patch.object(virtual, "redis", fake), \
+                mock.patch.object(virtual, "get_json", new=mock.AsyncMock(side_effect=lambda key: json.loads(fake.data[key]) if key in fake.data else None)):
+            await virtual.set_rotate("alice", "aaaaaaaaaaaa", False)
+            with self.assertRaises(LookupError):
+                await virtual.set_rotate("alice", "dddddddddddd", False)
+        saved = {item["id"]: item["managed"] for item in json.loads(fake.data[virtual._key("alice")])}
+        self.assertEqual((saved["aaaaaaaaaaaa"]["rotate"], saved["bbbbbbbbbbbb"]["rotate"], saved["cccccccccccc"]["rotate"]), (False, False, True))
+        self.assertEqual(saved["aaaaaaaaaaaa"]["run_id"], "r1")  # 장부는 그대로(새로 시작하지 않음)
+        self.assertIn(virtual.ledger_key("alice", "aaaaaaaaaaaa"), fake.data)
 
     async def test_change_end_date_moves_group_and_keeps_original(self):
         import json

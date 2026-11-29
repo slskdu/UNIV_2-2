@@ -22,6 +22,7 @@ from typing import Any
 
 from .briefing import MARKET_GAUGES
 from .redis_client import get_json, redis
+from .toss_api import TossMaintenanceError
 
 logger = logging.getLogger(__name__)
 
@@ -190,6 +191,8 @@ async def grade_market(api: Any, market: str, today: str, fetch=None) -> int:
         async with semaphore:
             try:
                 rows = await fetch(symbol, start, today)
+            except TossMaintenanceError:
+                return  # 토스 점검 중: 다음 날 다시 채점
             except Exception:
                 logger.exception("stock memory grade failed: %s", symbol)
                 return
@@ -207,6 +210,41 @@ async def grade_market(api: Any, market: str, today: str, fetch=None) -> int:
     symbols = sorted(await redis.smembers(index_key(market)))
     await asyncio.gather(*(one(symbol) for symbol in symbols))
     return graded
+
+
+# --- 판단 성적표(시장 전체) -------------------------------------------------------------------------
+
+# 종류별로 '맞았다'의 뜻: 사거나 추천한 것은 그 뒤 지수보다 나았으면, 팔거나 위험·매도 의견을 낸 것은 지수보다 못했으면.
+GOOD_IF_UP = {"ai_pick", "pick", "buy", "review_hold"}
+GOOD_IF_DOWN = {"ai_risk", "risk", "sell", "review_sell"}
+SCORE_LABELS = {"ai_pick": "AI 추천", "pick": "테마 추천 종목", "ai_risk": "AI 위험 지정", "risk": "규칙 위험 종목",
+                "review_hold": "AI 점검: 보유", "review_sell": "AI 점검: 매도", "buy": "자동 운용 매수", "sell": "자동 운용 매도"}
+
+
+def scorecard(all_events: list[dict[str, Any]], horizon: int = 5) -> list[dict[str, Any]]:
+    """판단 종류별: 판단 수, 채점된 수, horizon거래일 뒤 평균 수익률·지수 대비, 적중률(지수 대비 기준)."""
+    rows = []
+    for kind, label in SCORE_LABELS.items():
+        events = [event for event in all_events if event["type"] == kind]
+        graded = [event["outcome"] for event in events if f"x{horizon}" in (event.get("outcome") or {})]
+        hits = sum(1 for outcome in graded if (outcome[f"x{horizon}"] > 0 if kind in GOOD_IF_UP else outcome[f"x{horizon}"] < 0))
+        rows.append({
+            "type": kind, "label": label, "count": len(events), "graded": len(graded),
+            "avg_return": round(sum(outcome[f"d{horizon}"] for outcome in graded) / len(graded), 4) if graded else None,
+            "avg_excess": round(sum(outcome[f"x{horizon}"] for outcome in graded) / len(graded), 4) if graded else None,
+            "hit_rate": round(hits / len(graded), 3) if graded else None,
+            "good_if": "up" if kind in GOOD_IF_UP else "down",
+        })
+    return rows
+
+
+async def market_scorecard(market: str, horizon: int = 5) -> dict[str, Any]:
+    events: list[dict[str, Any]] = []
+    for symbol in await redis.smembers(index_key(market)):
+        events += await get_json(memory_key(market, symbol)) or []
+    return {"market": market, "horizon": horizon, "symbols": len({event["symbol"] for event in events}),
+            "events": len(events), "rows": scorecard(events, horizon),
+            "first_day": min((event["day"] for event in events), default=None)}
 
 
 # --- 요약(판단에 쓸 때) ---------------------------------------------------------------------------

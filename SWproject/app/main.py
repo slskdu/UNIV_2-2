@@ -13,6 +13,7 @@ from .api.virtual_routes import router as virtual_router
 from .collector import collector_loop
 from .config import get_settings
 from .managed_live import managed_live_loop
+from .notify import install_error_handler
 from .redis_client import close_redis, redis
 from .sectors import sector_flow_loop
 from .toss_api import TossApiClient
@@ -21,6 +22,7 @@ from .users import set_shared_api
 
 logging.basicConfig(level=logging.INFO)
 settings = get_settings()
+install_error_handler()  # 서버 오류를 Discord로(DISCORD_WEBHOOK_URL이 있을 때만, 같은 내용은 1시간에 한 번)
 
 
 @asynccontextmanager

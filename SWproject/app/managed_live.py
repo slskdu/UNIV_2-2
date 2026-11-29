@@ -18,14 +18,24 @@ from datetime import datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from . import notify
 from .briefing import KST, MARKET_GAUGES
 from .decision import RISK_KINDS, Context, ai_review, metrics, snapshot_info
 from .exit_signals import TRAIL_ARM
-from .managed import execute_plan, live_tick, needed_symbols, next_session_day, plan_orders, snapshot_id, usable_snapshots
+from .managed import (
+    execute_plan,
+    live_tick,
+    needed_symbols,
+    next_session_day,
+    plan_orders,
+    plan_signature,
+    snapshot_id,
+    usable_snapshots,
+)
 from .redis_client import get_json, redis, set_json
 from .simulation import COST, market_is_weak
 from .stock_memory import events_from_history, events_from_review, events_from_trades, grade_market, safe_remember
-from .toss_api import TossApiClient
+from .toss_api import TossApiClient, TossMaintenanceError
 from .virtual import (
     MANAGED_LOOKBACK_DAYS,
     _recent_candles,
@@ -78,6 +88,8 @@ def review_key(market: str, day: str) -> str:
 async def _candles(api: TossApiClient, symbol: str, start: str, end: str) -> list[dict[str, Any]]:
     try:
         return await _recent_candles(api, symbol, start, end)
+    except TossMaintenanceError:
+        return []  # 토스 점검 중: 오늘 봉이 없는 것처럼(그 확인 때는 거래 안 함)
     except Exception:
         logger.exception("managed live price failed: %s", symbol)
         return []
@@ -207,8 +219,13 @@ async def tick_market(api: TossApiClient, market: str, entries: list[dict[str, A
         before = len(entry["ledger"].get("trades") or [])
         plan = entry["ledger"].get("plan")
         if plan and not plan.get("executed") and plan.get("for_day", day) <= day:
-            entry["ledger"] = {**entry["ledger"], **execute_plan(entry["ledger"], portfolio, opens, history, day, now_text, COST, trail,
-                                                                 TRAIL_ARM, rotate, plan_ctx)}
+            if plan.get("signature") != plan_signature(trail, rotate):
+                # 예약을 만든 뒤 설정이 바뀜(장이 열리기 전에 다시 만들 틈이 없었음): 옛 예약은 버리고 장중 판단에 맡김
+                logger.info("stale plan dropped: %s %s", portfolio["id"], plan.get("signature"))
+                entry["ledger"] = {**entry["ledger"], "plan": {**plan, "executed": True, "executed_at": now_text, "dropped": True, "orders": []}}
+            else:
+                entry["ledger"] = {**entry["ledger"], **execute_plan(entry["ledger"], portfolio, opens, history, day, now_text, COST, trail,
+                                                                     TRAIL_ARM, rotate, plan_ctx)}
         state = live_tick(entry["ledger"], portfolio, quotes, history, day, now_text, COST, trail, TRAIL_ARM, rotate, ctx)
         entry["ledger"] = {**entry["ledger"], **state, "updated_at": now_text,
                            "context": {"weak_market": weak, "late": ctx.late, "review_count": len(review)}}
@@ -216,7 +233,47 @@ async def tick_market(api: TossApiClient, market: str, entries: list[dict[str, A
         new_trades += entry["ledger"]["trades"][before:]
     if new_trades:
         await safe_remember(market, events_from_trades(new_trades, day))
+        if notify.enabled("trades"):
+            grouped = [(entry["portfolio"], [trade for trade in entry["ledger"]["trades"] if trade.get("time") == now_text])
+                       for entry in entries]
+            await notify.send(notify.trades_message(market.upper(), [item for item in grouped if item[1]]), kind="trades")
     return len(entries)
+
+
+CLOSE_REPORT_DELAY = timedelta(minutes=25)  # 장 마감(session_close) 뒤 이만큼 지나고, 그날 최종 추천 기록이 끝난 뒤에 보냄
+CLOSE_REPORT_WINDOW = timedelta(hours=6)
+
+
+async def close_report(api: TossApiClient, market: str, entries: list[dict[str, Any]], now: datetime) -> bool:
+    """장 마감 요약을 Discord로(시장마다 하루 한 번). 보냈으면 True."""
+    if not notify.enabled("close") or market_session(market, now)[0]:
+        return False
+    day = price_day(market, now)
+    ready = session_close(market.upper(), day) + CLOSE_REPORT_DELAY
+    if not (ready <= now < ready + CLOSE_REPORT_WINDOW):
+        return False
+    record = await redis.get(f"insight:auto-record:{market}:{day}")
+    if (record in (None, "running")) and now < ready + timedelta(minutes=40):
+        return False  # 그날 최종 추천 기록(장 마감 15분 뒤)을 조금 더 기다림
+    if not await redis.set(f"notify:close:{market}:{day}", now.strftime("%H:%M"), nx=True, ex=3 * 24 * 3600):
+        return False
+    index_symbol, index_name = MARKET_GAUGES[market.upper()][0]
+    index_rows = (await recent_candles(api, [index_symbol], now.date().isoformat())).get(index_symbol, [])
+    if not index_rows or index_rows[-1]["date"] != day:
+        return False  # 휴장일
+    narrative = None
+    try:
+        from .api.insight_routes import _single_market_briefing
+
+        briefing = await _single_market_briefing(api, market.upper(), refresh=False)
+        story = briefing.get("narrative") or {}
+        narrative = " ".join(filter(None, [story.get("headline"), story.get("summary")]))
+    except Exception:
+        logger.exception("close report briefing failed: %s", market)
+    flow = await get_json(f"insight:sector-flow:{market.lower()}")
+    embeds = [notify.market_embed(market.upper(), day, index_name, index_rows, market_is_weak([row["close"] for row in index_rows]), flow, narrative)]
+    embeds += [notify.portfolio_embed(entry["portfolio"], entry["ledger"], day, index_rows) for entry in entries if entry["ledger"].get("started")]
+    return await notify.send(embeds=embeds, kind="close")
 
 
 async def plan_market(api: TossApiClient, market: str, entries: list[dict[str, Any]], history: list[dict[str, Any]], now: datetime) -> int:
@@ -238,8 +295,10 @@ async def plan_market(api: TossApiClient, market: str, entries: list[dict[str, A
         if not entry["ledger"].get("started"):
             continue  # 처음 매수는 장이 열리면 지금 가격으로
         plan = entry["ledger"].get("plan") or {}
-        if plan and not plan.get("executed") and plan.get("for_day") == for_day and plan.get("based_on") == latest_id(entry["portfolio"]):
-            continue  # 이미 최신 추천으로 만든 예약이 있음
+        trail, rotate = managed_params(entry["portfolio"])
+        if (plan and not plan.get("executed") and plan.get("for_day") == for_day and plan.get("based_on") == latest_id(entry["portfolio"])
+                and plan.get("signature") == plan_signature(trail, rotate)):
+            continue  # 이미 최신 추천·지금 설정으로 만든 예약이 있음(설정이 바뀌었으면 다시 만듦)
         todo.append(entry)
     if not todo:
         return 0
@@ -284,6 +343,11 @@ async def run_once(api: TossApiClient, now: datetime | None = None) -> int:
             planned = await plan_market(api, market, group, histories.get(market, []), now)
             if planned:
                 logger.info("managed plan: %s %d portfolios", market, planned)
+        try:
+            if await close_report(api, market, group, now):
+                logger.info("close report sent: %s", market)
+        except Exception:
+            logger.exception("close report failed: %s", market)
     for market in ("kr", "us"):
         # 처음 한 번: 이미 쌓인 하루 추천 기록으로 종목별 판단 기록을 채움
         if await redis.set(f"stock:memory:backfilled:v1:{market}", now.strftime("%Y-%m-%d %H:%M"), nx=True):

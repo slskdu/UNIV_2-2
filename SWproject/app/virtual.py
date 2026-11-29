@@ -20,7 +20,7 @@ from typing import Any
 from .briefing import KST, MARKET_GAUGES
 from .history import fetch_daily_candles
 from .redis_client import get_json, redis, set_json
-from .exit_signals import TRAIL_ARM, TRAIL_DROP, exit_signals
+from .exit_signals import MANAGED_TRAIL, TRAIL_ARM, TRAIL_DROP, exit_signals
 from .managed import book_view, simulate_managed
 from .signals import compute_signals
 from .simulation import (
@@ -408,6 +408,22 @@ async def set_managed(username: str, portfolio_id: str, enabled: bool, rotate: b
     return target
 
 
+async def set_rotate(username: str, portfolio_id: str, rotate: bool) -> dict[str, Any]:
+    """'새 추천에서 빠지면 팔고 교체'만 켜거나 끕니다. 장부(run_id)는 그대로라 지금 보유·매매 기록이 이어집니다.
+    끄면 매도 신호(고점 대비 하락·위험 지정·AI 점검·근거 약화 등)가 날 때만 팔고, 그 돈으로 최신 추천을 삽니다.
+    '세 가지 비교' 묶음은 함께 바꿉니다."""
+    items = await list_portfolios(username)
+    target = next((item for item in items if item["id"] == portfolio_id), None)
+    if not target or not target.get("managed"):
+        raise LookupError("자동 운용 중인 가상 포트폴리오를 찾을 수 없습니다.")
+    group = target.get("group")
+    for item in items:
+        if item.get("managed") and (item["id"] == portfolio_id or (group and item.get("group") == group)):
+            item["managed"] = {**item["managed"], "rotate": rotate}
+    await redis.set(_key(username), json.dumps(items, ensure_ascii=False))
+    return target
+
+
 async def delete_portfolio(username: str, portfolio_id: str) -> None:
     items = [item for item in await list_portfolios(username) if item["id"] != portfolio_id]
     await redis.set(_key(username), json.dumps(items, ensure_ascii=False))
@@ -517,20 +533,45 @@ def ledger_key(username: str, portfolio_id: str) -> str:
 
 
 def managed_params(portfolio: dict[str, Any]) -> tuple[float, bool]:
-    return (portfolio.get("rules") or {}).get("trail") or TRAIL_DROP, bool((portfolio.get("managed") or {}).get("rotate"))
+    """자동 운용의 (고점 대비 매도 기준, 새 추천 교체). 매도 기준은 시장별(MANAGED_TRAIL: 국장 12%·미장 10%)."""
+    trail = MANAGED_TRAIL.get(portfolio["market"].upper(), (portfolio.get("rules") or {}).get("trail") or TRAIL_DROP)
+    return trail, bool((portfolio.get("managed") or {}).get("rotate"))
 
 
 async def replay_managed(fetch, portfolio: dict[str, Any], prices: dict[str, list[dict[str, Any]]], index_symbol: str,
-                         history: list[dict[str, Any]], last_day: str) -> dict[str, Any] | None:
-    """일봉으로 다시 계산(새로 살 종목의 가격이 필요하면 fetch(symbols)로 받아 prices에 넣고 다시). 실패하면 None."""
+                         history: list[dict[str, Any]], last_day: str, decide: bool = True) -> dict[str, Any] | None:
+    """일봉으로 다시 계산(새로 살 종목의 가격이 필요하면 fetch(symbols)로 받아 prices에 넣고 다시). 실패하면 None.
+    decide=False면 판단 모듈 없이(매도 신호 고점 대비 −10%·교체만) — 비교용."""
     trail, rotate = managed_params(portfolio)
     for _ in range(30):
-        run = simulate_managed(portfolio, prices, prices.get(index_symbol, []), history, last_day, COST, trail, TRAIL_ARM, rotate, decide=True)
+        run = simulate_managed(portfolio, prices, prices.get(index_symbol, []), history, last_day, COST, trail, TRAIL_ARM, rotate, decide=decide)
         if not run.get("missing"):
             return run
         prices.update(await fetch(run["missing"]))
     logger.warning("managed portfolio %s: too many price rounds", portfolio["id"])
     return None
+
+
+COMPARE_TTL = 30 * 60
+
+
+async def compare_variants(fetch, portfolio: dict[str, Any], prices: dict[str, list[dict[str, Any]]], index_symbol: str,
+                           history: list[dict[str, Any]], last_day: str, actual: dict[str, Any]) -> dict[str, Any]:
+    """같은 출발점(만든 날·처음 종목)에서 규칙만 바꿨다면: 판단 모듈(실제 장부) · 매도 신호만 · 그대로 보유 · 지수.
+    비교 대상은 일봉으로 다시 계산합니다(30분 캐시)."""
+    key = f"vp:compare:v1:{portfolio['id']}:{(portfolio.get('managed') or {}).get('run_id')}:{last_day}"
+    cached = await get_json(key)
+    if cached is None:
+        signals = await replay_managed(fetch, portfolio, prices, index_symbol, history, last_day, decide=False)
+        signals_value = (signals["series"][-1]["value"] if signals and signals.get("series") else None)
+        plain = {key_: value for key_, value in portfolio.items() if key_ not in {"managed", "open_ended"}}
+        hold = evaluate({**plain, "end_date": last_day, "rules": {**(portfolio.get("rules") or {}), "auto_sell": False}},
+                        prices, prices.get(index_symbol, []), last_day)
+        capital = portfolio["capital"]
+        cached = {"signals_only": round(signals_value / capital - 1, 4) if signals_value else None,
+                  "hold": hold.get("return"), "as_of": last_day}
+        await set_json(key, cached, COMPARE_TTL)
+    return {"decision": actual.get("return"), **cached, "index": actual.get("index_return")}
 
 
 def evaluate_managed(portfolio: dict[str, Any], prices: dict[str, list[dict[str, Any]]], index_candles: list[dict[str, Any]],
@@ -552,9 +593,10 @@ def evaluate_managed(portfolio: dict[str, Any], prices: dict[str, list[dict[str,
         return {**portfolio, "status": "pending", "holdings": [{**pick, "status": "pending"} for pick in portfolio["picks"]], "series": [],
                 "trades": [], "message": message}
     holdings = run["holdings"]
+    trail, _ = managed_params(portfolio)
     for holding in holdings:
         history = [candle for candle in prices.get(holding["symbol"], []) if candle["date"] <= end]
-        holding["signal"] = exit_signals(history, holding["buy_price"], holding["buy_date"])
+        holding["signal"] = exit_signals(history, holding["buy_price"], holding["buy_date"], trail=trail)
     rows = [candle for candle in index_candles if portfolio["created_date"] < candle["date"] <= end]
     index_entry = (rows[0].get("open") or rows[0]["close"]) if rows else None
     index_by_date, index_last, series = {candle["date"]: candle["close"] for candle in rows}, None, []
@@ -569,7 +611,7 @@ def evaluate_managed(portfolio: dict[str, Any], prices: dict[str, list[dict[str,
     return {
         **portfolio, "status": "finished" if finished else "active", "live": live, "holdings": holdings + run["closed"],
         "series": series, "trades": run["trades"], "cash_left": run["cash"], "waiting_cash": run["pending_cash"],
-        "reserve_cash": run.get("reserve_cash", 0), "plan": run.get("plan"),
+        "reserve_cash": run.get("reserve_cash", 0), "plan": run.get("plan"), "trail": trail,
         "value": value, "profit": round(value - capital, 2), "return": round(value / capital - 1, 4),
         "index_value": series[-1]["index_value"],
         "index_return": round(series[-1]["index_value"] / capital - 1, 4) if series[-1]["index_value"] else None,
@@ -624,6 +666,11 @@ async def evaluate_portfolios(api: TossApiClient, username: str) -> list[dict[st
                 result = (evaluate_managed(portfolio, prices, prices.get(index_symbol, []), history_cache[market], last_day)
                           if run_ok else {**portfolio, "status": "pending", "holdings": [], "series": [], "trades": [],
                                           "message": "가격을 불러오지 못했습니다. 잠시 뒤 다시 보세요."})
+            if result.get("status") != "pending":
+                try:
+                    result["comparison"] = await compare_variants(fetch, portfolio, prices, index_symbol, history_cache[market], last_day, result)
+                except Exception:
+                    logger.exception("managed comparison failed: %s", portfolio["id"])
         else:
             result = evaluate(portfolio, prices, prices.get(index_symbol, []), today.isoformat(), now=datetime.now(KST))
         results.append({**result, "index_name": index_name})

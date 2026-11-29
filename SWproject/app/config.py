@@ -67,6 +67,13 @@ class Settings(BaseSettings):
     # 쉼표로 여러 origin 지정. 운영에서는 * 대신 확장프로그램 ID를 명시하세요.
     cors_origins: str = "*"
 
+    # Discord 알림(app/notify.py): 채널 설정 → 연동 → 웹후크에서 만든 주소. 비밀값(아는 사람은 누구나 그 채널에 글을 올릴 수 있음).
+    # 비우면 알림을 보내지 않습니다. 장 마감 요약·매매·오류 알림을 각각 끌 수 있습니다.
+    discord_webhook_url: str = ""
+    notify_market_close: bool = True
+    notify_trades: bool = True
+    notify_errors: bool = True
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",

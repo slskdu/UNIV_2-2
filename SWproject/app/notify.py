@@ -1,0 +1,212 @@
+"""Discord 알림: 장 마감 요약(시장 + 투자 결과), 자동 운용 매매, 서버 오류.
+
+웹훅 주소는 서버 .env의 DISCORD_WEBHOOK_URL(비밀값). 비어 있으면 아무것도 보내지 않습니다.
+- 장 마감 요약: 장이 끝나고 그날 최종 추천·예약 주문까지 만든 뒤(마감 25분 뒤부터) 시장마다 하루 한 번.
+  매매가 없는 날도 보냅니다(시장 요약과 포트폴리오 성적은 매일 볼 가치가 있어서).
+- 매매 알림: 장중 5분 확인에서 사고판 것이 있으면 그때 한 번에 묶어서.
+- 오류 알림: app.* 로거의 ERROR를 같은 내용은 1시간에 한 번만, 전체는 1시간에 10건까지.
+Discord 한도: 메시지 2,000자, 임베드 설명 4,096자, 임베드 10개, 합계 6,000자 → 넘으면 잘라 냅니다.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import queue
+import threading
+import time as time_module
+from typing import Any
+
+import httpx
+
+from .config import get_settings
+
+logger = logging.getLogger(__name__)
+
+CONTENT_MAX, DESCRIPTION_MAX, EMBEDS_MAX, TOTAL_MAX = 2000, 4096, 10, 5800
+COLORS = {"up": 0xD33D4D, "down": 0x2672C8, "info": 0x667085, "error": 0xB42318}  # 한국식: 오르면 빨강, 내리면 파랑
+
+
+def enabled(kind: str = "") -> bool:
+    settings = get_settings()
+    if not settings.discord_webhook_url:
+        return False
+    return {"close": settings.notify_market_close, "trades": settings.notify_trades, "errors": settings.notify_errors}.get(kind, True)
+
+
+def _clip(text: str, size: int) -> str:
+    text = str(text or "")
+    return text if len(text) <= size else text[: size - 1] + "…"
+
+
+def fit_embeds(embeds: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Discord 한도에 맞게 자릅니다."""
+    out, total = [], 0
+    for embed in embeds[:EMBEDS_MAX]:
+        embed = {**embed, "title": _clip(embed.get("title", ""), 250), "description": _clip(embed.get("description", ""), DESCRIPTION_MAX)}
+        size = len(embed["title"]) + len(embed["description"])
+        if total + size > TOTAL_MAX:
+            room = TOTAL_MAX - total - len(embed["title"])
+            if room < 100:
+                break
+            embed["description"] = _clip(embed["description"], room)
+            size = len(embed["title"]) + len(embed["description"])
+        out.append(embed)
+        total += size
+    return out
+
+
+async def send(content: str = "", embeds: list[dict[str, Any]] | None = None, kind: str = "") -> bool:
+    """웹훅으로 보냅니다. 실패해도 예외를 내지 않습니다(알림이 매매를 막지 않게)."""
+    if not enabled(kind):
+        return False
+    payload: dict[str, Any] = {"username": "시장분석 봇", "allowed_mentions": {"parse": []}}
+    if content:
+        payload["content"] = _clip(content, CONTENT_MAX)
+    if embeds:
+        payload["embeds"] = fit_embeds(embeds)
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            response = await client.post(get_settings().discord_webhook_url, json=payload)
+            if response.status_code == 429:
+                await asyncio.sleep(min(5.0, float(response.json().get("retry_after", 1))))
+                response = await client.post(get_settings().discord_webhook_url, json=payload)
+            response.raise_for_status()
+        return True
+    except Exception as error:  # 웹훅 주소가 로그에 남지 않게 메시지만
+        logger.warning("discord notify failed: %s", type(error).__name__)
+        return False
+
+
+# --- 장 마감 요약 ----------------------------------------------------------------------------
+
+def _pct(value: float | None) -> str:
+    return "-" if value is None else f"{value * 100:+.2f}%"
+
+
+def _money(value: float, currency: str) -> str:
+    return f"${value:,.0f}" if currency == "USD" else f"{value / 10_000:,.1f}만원"
+
+
+def market_embed(market: str, day: str, index_name: str, index_rows: list[dict[str, Any]], weak: bool | None,
+                 flow: dict[str, Any] | None, narrative: str | None) -> dict[str, Any]:
+    """오늘 시장: 지수 등락·약세장 여부·강한/약한 분야·흐름이 바뀐 분야·AI 해석(있으면)."""
+    lines = []
+    today = [row for row in index_rows if row["date"] <= day]
+    change = None
+    if len(today) >= 2:
+        change = today[-1]["close"] / today[-2]["close"] - 1
+        lines.append(f"**{index_name}** {today[-1]['close']:,.2f} ({_pct(change)})")
+    if weak is not None:
+        lines.append("시장 상태: " + ("약세장(지수가 60일 평균선 아래) — 자동 운용은 절반만 투자" if weak else "60일 평균선 위"))
+    sectors = [sector for sector in (flow or {}).get("sectors", []) if (sector.get("rates") or {}).get("1d") is not None]
+    if sectors:
+        ranked = sorted(sectors, key=lambda sector: -sector["rates"]["1d"])
+        lines.append("강한 분야: " + ", ".join(f"{sector['name']} {sector['rates']['1d']:+.1f}%" for sector in ranked[:3]))
+        lines.append("약한 분야: " + ", ".join(f"{sector['name']} {sector['rates']['1d']:+.1f}%" for sector in ranked[-3:][::-1]))
+        rising = [sector["name"] for sector in sectors if sector.get("flow") in {"반등 전환", "상승 지속"}][:5]
+        falling = [sector["name"] for sector in sectors if sector.get("flow") in {"하락 전환", "하락 지속"}][:5]
+        if rising:
+            lines.append("오르는 흐름: " + ", ".join(rising))
+        if falling:
+            lines.append("내리는 흐름: " + ", ".join(falling))
+    if narrative:
+        lines.append(f"\n> {_clip(narrative, 500)}")
+    color = COLORS["info"] if change is None else COLORS["up"] if change >= 0 else COLORS["down"]
+    return {"title": f"{'국장' if market == 'KR' else '미장'} 장 마감 · {day}", "description": "\n".join(lines) or "시장 자료가 없습니다.", "color": color}
+
+
+def portfolio_embed(portfolio: dict[str, Any], ledger: dict[str, Any], day: str, index_rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """포트폴리오 하나: 평가액·오늘·누적 수익률·지수 대비, 오늘 매매, 다음 장 예약."""
+    currency = portfolio.get("currency") or ("USD" if portfolio["market"] == "US" else "KRW")
+    capital = float(portfolio["capital"])
+    value = ledger["cash"] + sum(item["shares"] * item.get("last_price", item["buy_price"]) * (1 - 0.0015) for item in ledger["held"].values())
+    series = ledger.get("series") or []
+    earlier = [point for point in series if point["date"] < day]
+    today_return = value / earlier[-1]["value"] - 1 if earlier and earlier[-1]["value"] else None
+    rows = [row for row in index_rows if portfolio["created_date"] < row["date"] <= day]
+    index_return = rows[-1]["close"] / (rows[0].get("open") or rows[0]["close"]) - 1 if rows else None
+    total = value / capital - 1
+    lines = [f"평가액 **{_money(value, currency)}** · 오늘 {_pct(today_return)} · 누적 **{_pct(total)}**"
+             + (f" (지수 {_pct(index_return)}, {(total - index_return) * 100:+.2f}%p)" if index_return is not None else ""),
+             f"보유 {len(ledger['held'])}종목 · 현금 {_money(ledger['cash'], currency)}"
+             + (f"(약세장이라 남겨 둔 돈 {_money(ledger.get('reserve') or 0, currency)})" if ledger.get("reserve") else "")]
+    trades = [trade for trade in ledger.get("trades") or [] if trade["date"] == day]
+    if trades:
+        lines.append(f"\n**오늘 매매 {len(trades)}건**")
+        for trade in trades[-8:]:
+            mark = "🔴 매수" if trade["action"] == "buy" else "🔵 매도"
+            result = f" ({_pct(trade['return'])})" if trade.get("return") is not None else ""
+            lines.append(f"{(trade.get('time') or '')[11:]} {mark} {trade['name']}{result} — {_clip(trade.get('reason', ''), 70)}")
+    else:
+        lines.append("오늘 매매 없음")
+    plan = ledger.get("plan") or {}
+    if plan and not plan.get("executed") and plan.get("orders"):
+        lines.append(f"\n**다음 장 예약({plan.get('for_day')} 시가)**")
+        for order in plan["orders"][:6]:
+            lines.append(f"{'매수' if order['action'] == 'buy' else '매도'} {order['name']} — {_clip(order.get('reason', ''), 60)}")
+    color = COLORS["up"] if (today_return or 0) >= 0 else COLORS["down"]
+    return {"title": f"{portfolio.get('name') or portfolio['source']}", "description": "\n".join(lines), "color": color}
+
+
+def trades_message(market: str, entries: list[tuple[dict[str, Any], list[dict[str, Any]]]]) -> str:
+    """장중 매매 알림 한 통(포트폴리오별로 묶어서)."""
+    lines = [f"**{'국장' if market == 'KR' else '미장'} 자동 운용 매매**"]
+    for portfolio, trades in entries:
+        lines.append(f"__{portfolio.get('name') or portfolio['source']}__")
+        for trade in trades:
+            mark = "🔴 매수" if trade["action"] == "buy" else "🔵 매도"
+            result = f" ({_pct(trade['return'])})" if trade.get("return") is not None else ""
+            lines.append(f"{(trade.get('time') or trade['date'])[11:]} {mark} {trade['name']} {trade['shares']}주{result} — {_clip(trade.get('reason', ''), 80)}")
+    return "\n".join(lines)
+
+
+# --- 오류 알림(로그 핸들러) ---------------------------------------------------------------------
+
+class DiscordErrorHandler(logging.Handler):
+    """app.* ERROR 로그를 Discord로(같은 내용 1시간 1번, 전체 1시간 10건). 보내기는 별도 스레드에서(로그 쓰는 쪽을 막지 않게)."""
+
+    PER_MESSAGE_SECONDS = 3600
+    HOURLY_LIMIT = 10
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.ERROR)
+        self._seen: dict[str, float] = {}
+        self._sent: list[float] = []
+        self._queue: queue.Queue[str] = queue.Queue(maxsize=50)
+        threading.Thread(target=self._worker, daemon=True).start()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if not record.name.startswith("app.") or record.name == __name__ or not enabled("errors"):
+            return
+        if record.exc_info and type(record.exc_info[1]).__name__ == "TossMaintenanceError":
+            return  # 토스 점검은 오류가 아님(점검 시작은 toss_api가 경고로 한 번 남김)
+        now = time_module.time()
+        key = f"{record.name}:{record.getMessage()[:120]}"
+        if now - self._seen.get(key, 0) < self.PER_MESSAGE_SECONDS:
+            return
+        self._sent = [stamp for stamp in self._sent if now - stamp < 3600]
+        if len(self._sent) >= self.HOURLY_LIMIT:
+            return
+        self._seen[key] = now
+        self._sent.append(now)
+        detail = record.getMessage()
+        if record.exc_info and record.exc_info[1] is not None:
+            detail += f"\n{type(record.exc_info[1]).__name__}: {_clip(str(record.exc_info[1]), 300)}"
+        try:
+            self._queue.put_nowait(f"⚠️ **서버 오류** `{record.name}`\n```{_clip(detail, 1500)}```")
+        except queue.Full:
+            pass
+
+    def _worker(self) -> None:
+        while True:
+            message = self._queue.get()
+            try:
+                httpx.post(get_settings().discord_webhook_url, json={"username": "시장분석 봇", "content": message,
+                                                                    "allowed_mentions": {"parse": []}}, timeout=10)
+            except Exception:
+                pass  # 오류 알림 실패를 다시 로그로 남기면 되풀이될 수 있어 조용히 넘어감
+
+
+def install_error_handler() -> None:
+    if enabled("errors"):
+        logging.getLogger().addHandler(DiscordErrorHandler())

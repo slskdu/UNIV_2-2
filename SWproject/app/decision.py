@@ -56,6 +56,9 @@ def metrics(closes: list[float]) -> dict[str, Any] | None:
             "above_ma20": (closes[-1] >= average20) if average20 else None, "rsi": rsi(closes)}
 
 
+ALL_RULES = ("weak_half", "weak_trail", "min_score", "overheat", "falling_theme", "risk_sell", "thesis", "profit_take", "gap")
+
+
 @dataclass
 class Context:
     """판단에 쓰는 그 시점의 자료."""
@@ -64,6 +67,16 @@ class Context:
     review: dict[str, dict[str, str]] = field(default_factory=dict)  # 종목 → AI 점검 {"action", "reason"}
     late: bool = True  # 마감 무렵(하루 한 번 보는 매도 기준을 볼 때)
     tech: Callable[[str], dict[str, Any] | None] = lambda symbol: None
+    # 켜 둔 규칙(검증에서 하나씩 끄고 비교, app/validation.py). 운용은 모두 켬.
+    rules: frozenset[str] = frozenset(ALL_RULES)
+    min_score: float | None = None  # 최소 근거 점수 바꿔 보기(None이면 BUY_MIN_SCORE·WEAK_BUY_MIN_SCORE)
+    # 약세장 투자 방식: "half" = 살 때마다 절반만(지금), "target" = 전체 투자 비중을 weak_target까지만 유지
+    weak_mode: str = "half"
+    weak_target: float = 0.5
+    thesis_r20: float = -0.05  # 추천 근거 약화 매도의 20일 수익률 기준(THESIS_R20)
+
+    def on(self, rule: str) -> bool:
+        return rule in self.rules
 
 
 def snapshot_info(snapshot: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
@@ -82,7 +95,8 @@ def snapshot_info(snapshot: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
 def rank_buys(options: list[tuple[str, str]], snapshot: dict[str, Any] | None, ctx: Context) -> list[tuple[str, str, str]]:
     """살 후보를 걸러 점수 순으로: [(symbol, name, 이유)]."""
     info = snapshot_info(snapshot)
-    minimum = WEAK_BUY_MIN_SCORE if ctx.weak_market else BUY_MIN_SCORE
+    base = ctx.min_score if ctx.min_score is not None else BUY_MIN_SCORE
+    minimum = base + (WEAK_BUY_MIN_SCORE - BUY_MIN_SCORE if ctx.weak_market else 0)
     ranked = []
     for symbol, name in options:
         row = info.get(symbol, {"evidence": None, "kinds": set(), "theme": ""})
@@ -91,12 +105,12 @@ def rank_buys(options: list[tuple[str, str]], snapshot: dict[str, Any] | None, c
         if (ctx.review.get(symbol) or {}).get("action") == "sell":
             continue  # 오늘 AI 점검이 매도로 본 종목은 추천에 있어도 사지 않음
         evidence = row["evidence"]
-        if evidence is not None and evidence < minimum:
+        if ctx.on("min_score") and evidence is not None and evidence < minimum:
             continue
-        if ctx.flows.get(row["theme"]) in FALLING_FLOWS:
+        if ctx.on("falling_theme") and ctx.flows.get(row["theme"]) in FALLING_FLOWS:
             continue
         tech = ctx.tech(symbol) or {}
-        if is_overheated(tech.get("r5"), tech.get("r20")):
+        if ctx.on("overheat") and is_overheated(tech.get("r5"), tech.get("r20")):
             continue
         ai = "ai_pick" in row["kinds"]
         score = (evidence if evidence is not None else 50) + (AI_BONUS if ai else 0) + (BOTH_BONUS if ai and "pick" in row["kinds"] else 0)
@@ -114,11 +128,11 @@ def exit_reason(item: dict[str, Any], price: float, snapshot: dict[str, Any] | N
                 trail: float, arm: float) -> str | None:
     """보유 종목을 팔 이유(없으면 None). item에는 buy_price·peak(이 가격을 반영한 최고가)가 있어야 합니다."""
     symbol = item["symbol"]
-    drop = min(trail, WEAK_TRAIL) if ctx.weak_market else trail
+    drop = min(trail, WEAK_TRAIL) if ctx.weak_market and ctx.on("weak_trail") else trail
     if item["peak"] >= item["buy_price"] * (1 + arm) and price / item["peak"] - 1 <= -drop:
         return f"고점 대비 −{round(drop * 100)}%" + (" (약세장 기준)" if ctx.weak_market and drop < trail else "")
     info = snapshot_info(snapshot)
-    if info.get(symbol, {}).get("kinds", set()) & RISK_KINDS:
+    if ctx.on("risk_sell") and info.get(symbol, {}).get("kinds", set()) & RISK_KINDS:
         return "위험 종목으로 지정됨(추천 기록)"
     review = ctx.review.get(symbol)
     if review and review.get("action") == "sell":
@@ -128,13 +142,13 @@ def exit_reason(item: dict[str, Any], price: float, snapshot: dict[str, Any] | N
     tech = ctx.tech(symbol) or {}
     gain = price / item["buy_price"] - 1
     recommended = symbol in info and not (info[symbol]["kinds"] & RISK_KINDS)
-    if (not recommended and tech.get("above_ma20") is False and tech.get("r20") is not None
-            and tech["r20"] <= THESIS_R20 and gain < 0):
+    if (ctx.on("thesis") and not recommended and tech.get("above_ma20") is False and tech.get("r20") is not None
+            and tech["r20"] <= ctx.thesis_r20 and gain < 0):
         return f"추천 근거 약화(추천에서 빠짐·20일선 아래·20일 {tech['r20'] * 100:+.1f}%)"
     theme = item.get("theme") or info.get(symbol, {}).get("theme") or ""
-    if ctx.flows.get(theme) in FALLING_FLOWS and tech.get("above_ma20") is False:
+    if ctx.on("falling_theme") and ctx.flows.get(theme) in FALLING_FLOWS and tech.get("above_ma20") is False:
         return f"테마 흐름 하락({theme} {ctx.flows[theme]}·20일선 아래)"
-    if gain >= PROFIT_TAKE and (tech.get("rsi") or 0) >= PROFIT_RSI:
+    if ctx.on("profit_take") and gain >= PROFIT_TAKE and (tech.get("rsi") or 0) >= PROFIT_RSI:
         return f"이익 실현(+{gain * 100:.0f}%·RSI {tech['rsi']:.0f} 과열)"
     return None
 

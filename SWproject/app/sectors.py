@@ -9,7 +9,7 @@ from .history import build_equal_weight_index, fetch_daily_candles, summarize_tr
 from .news_classifier import classify_and_digest, tone_price_signal
 from .redis_client import get_json, set_json
 from .sector_news import KST, collect_news, sector_targets
-from .toss_api import TossApiClient
+from .toss_api import TossApiClient, TossMaintenanceError
 from .translator import attach_korean_titles
 
 logger = logging.getLogger(__name__)
@@ -163,6 +163,8 @@ async def sector_flow_loop(api: TossApiClient) -> None:
             try:
                 await get_sector_flow(api, market, force=True)
                 logger.info("sector flow refreshed: %s", market)
+            except TossMaintenanceError:
+                break  # 토스 점검 중: 다음 주기에 다시(이전 분야 흐름은 캐시에 남아 있음)
             except Exception:
                 logger.exception("sector flow refresh failed: %s", market)
         await asyncio.sleep(SECTOR_FLOW_REFRESH_SECONDS)

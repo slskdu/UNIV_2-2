@@ -1,4 +1,6 @@
 import asyncio
+import logging
+import time
 from typing import Any
 
 import httpx
@@ -6,11 +8,20 @@ import httpx
 from .auth import TossTokenManager
 from .config import Settings
 
+logger = logging.getLogger(__name__)
+
+RETRY_429 = 2  # 호출 한도(429) 재시도 횟수: 기다리는 시간을 조금씩 늘려 가며
+MAINTENANCE_PAUSE_SECONDS = 5 * 60  # 토스 점검("maintenance") 응답을 받으면 이만큼 호출을 쉼(11-28~29 점검 때 20초마다 재시도해 오류 로그 8,500건)
+
 
 class TossApiError(RuntimeError):
     def __init__(self, message: str, status_code: int | None = None):
         super().__init__(message)
         self.status_code = status_code
+
+
+class TossMaintenanceError(TossApiError):
+    """토스 Open API 점검 중. 쉬는 동안은 요청을 보내지 않고 바로 이 오류를 냅니다(부르는 쪽은 조용히 넘어가면 됨)."""
 
 
 class TossApiClient:
@@ -24,6 +35,20 @@ class TossApiClient:
         self._public_sector_cache: dict[str, str | None] = {}
         self._public_name_cache: dict[str, str | None] = {}
         self._sector_lookup_semaphore = asyncio.Semaphore(4)
+        self.maintenance_until = 0.0  # time.monotonic() 기준
+
+    def _check_maintenance(self) -> None:
+        left = self.maintenance_until - time.monotonic()
+        if left > 0:
+            raise TossMaintenanceError(f"토스 Open API 점검 중(약 {int(left)}초 뒤 다시 확인)", 503)
+
+    def _note_maintenance(self, response: httpx.Response) -> None:
+        """점검 응답이면 MAINTENANCE_PAUSE_SECONDS 동안 쉬기 시작하고(로그는 그때 한 번) 오류를 냅니다."""
+        if response.status_code >= 500 and '"maintenance"' in response.text:
+            if self.maintenance_until <= time.monotonic():
+                logger.warning("toss open api maintenance: pausing calls for %ds", MAINTENANCE_PAUSE_SECONDS)
+            self.maintenance_until = time.monotonic() + MAINTENANCE_PAUSE_SECONDS
+            raise TossMaintenanceError("토스 Open API 점검 중입니다. 잠시 후 다시 시도해 주세요.", response.status_code)
 
     async def close(self) -> None:
         await self.client.aclose()
@@ -35,6 +60,7 @@ class TossApiClient:
         market_country: str | None = None,
         duration: str | None = None,
     ) -> Any:
+        self._check_maintenance()
         token = await self.token_manager.get_access_token()
         params = {
             self.settings.ranking_type_param: ranking_type,
@@ -56,6 +82,7 @@ class TossApiClient:
             await asyncio.sleep(max(0.0, retry_after))
             response = await self._get_ranking(token, params)
         if response.is_error:
+            self._note_maintenance(response)
             raise TossApiError(f"Toss API {response.status_code}: {response.text[:500]}")
         return response.json()
 
@@ -67,7 +94,9 @@ class TossApiClient:
         )
 
     async def _get_result(self, path: str, params: dict[str, Any] | None = None) -> Any:
-        """인증 GET 공통 처리. 401은 토큰 재발급, 429는 Retry-After 대기 후 1회씩 재요청합니다."""
+        """인증 GET 공통 처리. 401은 토큰 재발급 후 1회, 429는 Retry-After만큼(최대 5초) 기다렸다가 최대 RETRY_429번 재요청합니다.
+        토스 점검 응답이면 MAINTENANCE_PAUSE_SECONDS 동안 요청을 보내지 않고 TossMaintenanceError를 냅니다."""
+        self._check_maintenance()
         token = await self.token_manager.get_access_token()
 
         async def send(access_token: str) -> httpx.Response:
@@ -82,11 +111,14 @@ class TossApiClient:
             self.token_manager._access_token = None
             token = await self.token_manager.get_access_token()
             response = await send(token)
-        if response.status_code == 429:
-            retry_after = float(response.headers.get("Retry-After", "1"))
-            await asyncio.sleep(max(0.0, retry_after))
+        for attempt in range(RETRY_429):
+            if response.status_code != 429:
+                break
+            retry_after = float(response.headers.get("Retry-After", "1") or 1)
+            await asyncio.sleep(min(5.0, max(0.5, retry_after)) * (attempt + 1))
             response = await send(token)
         if response.is_error:
+            self._note_maintenance(response)
             raise TossApiError(
                 f"Toss API {path} {response.status_code}: {response.text[:500]}",
                 response.status_code,

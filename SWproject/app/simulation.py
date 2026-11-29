@@ -277,13 +277,13 @@ async def build_universe(api: TossApiClient, market: str) -> list[dict[str, str]
 
 
 async def _candles(api: TossApiClient, symbol: str) -> list[dict[str, Any]]:
-    key = f"sim:candles:v1:{symbol}:{date.today().isoformat()}"
+    key = f"sim:candles:v2:{symbol}:{date.today().isoformat()}"  # v2: 시가 추가(판단 모듈 검증의 시가 매수·갭 상승)
     cached = await get_json(key)
     if cached is not None:
         return cached
     today = date.today()
     candles = await fetch_daily_candles(api, symbol, today - timedelta(days=HISTORY_DAYS), today)
-    slim = [{"date": candle["date"], "close": candle["close"], "volume": candle.get("volume")} for candle in candles]
+    slim = [{"date": candle["date"], "open": candle.get("open"), "close": candle["close"], "volume": candle.get("volume")} for candle in candles]
     await set_json(key, slim, 24 * 60 * 60)
     return slim
 
