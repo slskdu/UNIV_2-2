@@ -57,6 +57,14 @@ def metrics(closes: list[float]) -> dict[str, Any] | None:
 
 
 ALL_RULES = ("weak_half", "weak_trail", "min_score", "overheat", "falling_theme", "risk_sell", "thesis", "profit_take", "gap")
+# 시장별로 끈 규칙. 11-30 검증(5년 5구간·두 방식 섞기·매달 출발 1년 운용 48번)에서 국장은 '추천 근거 약화 매도'가
+# 세 가지 모두 해로웠음(1년 중앙값 +12%→+17%). 미장은 차이가 작고 엇갈려 유지.
+MARKET_OFF_RULES: dict[str, frozenset[str]] = {"KR": frozenset({"thesis"})}
+
+
+def live_rules(market: str) -> frozenset[str]:
+    """실제 자동 운용에서 켜 둔 판단 규칙."""
+    return frozenset(ALL_RULES) - MARKET_OFF_RULES.get(market.upper(), frozenset())
 
 
 @dataclass

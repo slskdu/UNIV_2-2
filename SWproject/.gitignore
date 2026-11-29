@@ -26,3 +26,5 @@ __pycache__/
 *.pem
 *.key
 *.crt
+# 매일 판단 재료 기록(app/archive.py, 로컬 실행 시)
+archive/

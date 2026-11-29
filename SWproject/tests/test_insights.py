@@ -1738,11 +1738,36 @@ class PortfolioRuleTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(result["hedge"]["rows"]), 6)  # 비중 3가지 × 최대 보유 2가지
         self.assertEqual(result["hedge"]["symbol"], "114800")
         self.assertEqual({rule["rule"] for rule in result["rules"]}, set(TESTED_RULES))
-        self.assertTrue(all(rule["label"] == RULE_LABELS[rule["rule"]] for rule in result["rules"]))
+        self.assertTrue(all(rule["label"].startswith(RULE_LABELS[rule["rule"]]) for rule in result["rules"]))
         full = result["rows"][0]
         self.assertTrue({"total", "first", "second", "max_drawdown", "trades", "index_total"} <= set(full))
         self.assertAlmostEqual((1 + full["first"]) * (1 + full["second"]) - 1, full["total"], places=3)  # 앞·뒤 절반이 이어짐
         self.assertEqual([tune["name"] for tune in result["tuning"]], ["고점 대비 하락폭", "최소 근거 점수"])
+        combos = result["combos"]
+        none = result["rows"][1]
+        self.assertEqual(combos["base"]["total"], none["total"])  # 기준 = 단순 방식
+        self.assertEqual(len(combos["rows"]), 4 + len(TESTED_RULES))
+        self.assertTrue(all(row["verdict"] and "folds" in row for row in combos["rows"]))
+        blend = combos["rows"][0]["total"]  # 반반(다시 맞추지 않음) = 두 방식 수익률의 평균
+        self.assertAlmostEqual(blend, (full["total"] + none["total"]) / 2, places=3)
+        from app.validation import daily_snapshots, window_study
+
+        snapshots = daily_snapshots(series, {symbol: symbol for symbol in series})
+        study = window_study(series, index, snapshots, "KR", frozenset(TESTED_RULES), window=20, step=10)
+        self.assertGreaterEqual(study["count"], 3)
+        by_key = {row["key"]: row for row in study["rows"]}
+        self.assertEqual(set(by_key), {"simple", "full", "no_thesis", "frame", "regime", "blend"})
+        self.assertIsNone(by_key["simple"]["beat_simple"])
+        self.assertTrue(all(row["count"] == study["count"] and row["worst"] <= row["median"] for row in study["rows"]))
+        self.assertTrue(0 <= by_key["full"]["beat_simple"] <= 1)
+        # 국장은 근거 약화 매도를 꺼 둠 → 검증 '지금 운용'에서도 빠지고, 규칙 표에는 '다시 켰다면'으로
+        from app.decision import ALL_RULES, live_rules
+
+        self.assertNotIn("thesis", live_rules("KR"))
+        self.assertEqual(live_rules("us"), frozenset(ALL_RULES))
+        thesis = next(rule for rule in result["rules"] if rule["rule"] == "thesis")
+        self.assertTrue(thesis.get("currently_off"))
+        self.assertFalse(any("thesis_r20" in item["options"] for item in result["experiments"]))
 
     def test_inverse_hedge_overlay(self):
         from app.managed import Book
@@ -1929,6 +1954,31 @@ class PortfolioRuleTest(unittest.IsolatedAsyncioTestCase):
         themes = [{"kind": "trend", "name": "t", "sector_id": 1, "stocks": [{"symbol": "T0", "name": "t0", "evidence": {"score": 60}}]}]
         self.assertEqual(len(combined_picks(themes, ai)), 8)  # AI가 8개를 고르면 8개 모두
         self.assertEqual(len(combined_picks(themes, ai[:2])), 3)  # 적으면 테마로 채움(테마 후보가 있는 만큼, 최대 5)
+
+    def test_feature_archive(self):
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        from app import archive
+
+        candles = [{"date": f"2026-{1 + day // 28:02d}-{1 + day % 28:02d}", "close": 100 + day} for day in range(80)]
+        evidence = {"score": 64, "factors": [{"key": "momentum", "signal": 1}, {"key": "flows", "signal": -1}]}
+        flows = [{"foreigner": {"netBuyVolume": 100}, "institution": {"netBuyVolume": -30}}] * 6
+        digest = {"positive": 3, "negative": 1, "neutral": 2, "relevant_count": 6}
+        row = archive.stock_features(candles, evidence, flows, digest, ["ai_pick"])
+        self.assertEqual((row["close"], row["score"], row["roles"]), (179, 64, ["ai_pick"]))
+        self.assertEqual(row["factors"], {"momentum": 1, "flows": -1})
+        self.assertEqual((row["foreign_net5"], row["institution_net5"]), (500, -150))  # 최근 5일만
+        self.assertTrue(row["above_ma20"])
+        self.assertEqual(row["news"]["positive"], 3)
+        self.assertEqual(archive.roles_from_snapshot({"items": [{"symbol": "A", "kind": "ai_pick"}, {"symbol": "A", "kind": "combined"}]}),
+                         {"A": ["ai_pick", "combined"]})
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(archive, "ARCHIVE_DIR", Path(folder)):
+            archive.save_day("KR", "2026-11-30", {"stocks": {"005930": row}})
+            self.assertEqual(archive.load_day("kr", "2026-11-30")["stocks"]["005930"]["score"], 64)
+            self.assertEqual(archive.archived_days("KR"), ["2026-11-30"])
+            self.assertIsNone(archive.load_day("KR", "2026-12-01"))
 
     def test_crumbs_do_not_block_buying(self):
         from app.managed import live_tick

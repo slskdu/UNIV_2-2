@@ -31,6 +31,16 @@ if (-not (Test-Path $target)) {
     & scp -i $Key -o BatchMode=yes $("${Server}:$latest") $target
     if ($LASTEXITCODE -ne 0) { throw "내려받기 실패" }
 }
-Get-ChildItem $Dest -Filter "redis-*.rdb" | Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-$KeepDays) } | Remove-Item -Force
-"$(Get-Date -Format s) pulled $name $((Get-Item $target).Length) bytes" | Add-Content (Join-Path $Dest "pull.log")
-Write-Output "받음: $target"
+# 매일 판단 재료 기록 묶음(archive-날짜.tgz)도 최신 하나를 받음(없으면 건너뜀)
+$archive = (& ssh -i $Key -o BatchMode=yes -o ConnectTimeout=20 $Server "ls -1t /home/ubuntu/backups/redis/archive-*.tgz 2>/dev/null | head -1")
+if ($archive) {
+    $archive = $archive.Trim()
+    $archiveTarget = Join-Path $Dest (Split-Path $archive -Leaf)
+    if (-not (Test-Path $archiveTarget)) {
+        & scp -i $Key -o BatchMode=yes $("${Server}:$archive") $archiveTarget
+        if ($LASTEXITCODE -ne 0) { throw "판단 재료 기록 내려받기 실패" }
+    }
+}
+Get-ChildItem $Dest -Include "redis-*.rdb", "archive-*.tgz" -Recurse | Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-$KeepDays) } | Remove-Item -Force
+"$(Get-Date -Format s) pulled $name $((Get-Item $target).Length) bytes$(if ($archive) { ' + ' + (Split-Path $archive -Leaf) })" | Add-Content (Join-Path $Dest "pull.log")
+Write-Output "받음: $target$(if ($archive) { ' + ' + (Split-Path $archive -Leaf) })"

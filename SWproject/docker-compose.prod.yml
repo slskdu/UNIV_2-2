@@ -35,13 +35,16 @@ services:
     # 앱 포트가 바깥에 안 열려 있어 Caddy·서버 안에서만 이 헤더를 보낼 수 있으므로 모든 프록시 IP를 믿어도 됩니다.
     command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "9000", "--workers", "1",
               "--proxy-headers", "--forwarded-allow-ips=*"]
+    volumes:
+      - archive:/app/archive   # 매일 판단 재료 기록(디스크, 하루 수십 KB)
     depends_on:
       redis:
         condition: service_healthy
     restart: unless-stopped
     logging:
       driver: json-file
-      options: { max-size: "10m", max-file: "3" }
+      # 11-28 토스 점검 때 오류 로그가 넘쳐 예전 로그가 밀려났음 → 보관량을 늘림(최대 100MB)
+      options: { max-size: "20m", max-file: "5" }
 
   redis:
     image: redis:7-alpine
@@ -58,6 +61,8 @@ services:
     restart: unless-stopped
 
 volumes:
+  archive:
+    name: market-archive   # 매일 판단 재료 기록(app/archive.py) — 지우지 마세요(몇 달 쌓여야 검증에 씀)
   redis-data:
     name: market-redis-data
   caddy-data:

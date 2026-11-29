@@ -18,7 +18,7 @@ from datetime import datetime
 from typing import Any
 
 from .briefing import KST, MARKET_GAUGES
-from .decision import ALL_RULES
+from .decision import ALL_RULES, live_rules
 from .exit_signals import MANAGED_TRAIL, TRAIL_ARM, TRAIL_DROP
 from .managed import Book, replay_book
 from .redis_client import get_json, set_json
@@ -69,7 +69,7 @@ def daily_snapshots(series: dict[str, list[dict[str, Any]]], names: dict[str, st
     return snapshots
 
 
-FOLDS = 4  # 검증 기간을 이만큼 구간으로 나눠, 규칙이 여러 구간에서 같은 방향으로 도움이 됐는지 봄
+FOLDS = 5  # 검증 기간을 이만큼 구간으로(약 1년씩) 나눠, 규칙이 여러 구간에서 같은 방향으로 도움이 됐는지 봄
 
 
 def _fold_bounds(days: list[str]) -> list[tuple[str, str]]:
@@ -245,13 +245,150 @@ def verdict(full: dict[str, Any], off: dict[str, Any]) -> str:
     return f"엇갈림({wins}/{total}구간 도움, 판단 보류)"
 
 
+# --- 두 방식 섞기(11-30): 단순 방식을 기준으로 비교 ------------------------------------------------
+BLEND_SHARE = 0.5  # 반반 나누기에서 판단 모듈 몫
+
+
+def blend_points(a: Book, b: Book, share: float = BLEND_SHARE) -> list[dict[str, Any]]:
+    """처음 돈을 share : 1−share로 나눠 두 방식을 따로 굴린 합(중간에 다시 맞추지 않음). 두 장부 모두 같은 돈으로 시작했다고 봄."""
+    other = {point["date"]: point["value"] for point in b.series}
+    return [{"date": point["date"], "value": round(share * point["value"] + (1 - share) * other[point["date"]], 2)}
+            for point in a.series if point["date"] in other]
+
+
+def combo_study(series: dict[str, list[dict[str, Any]]], index_rows: list[dict[str, Any]], snapshots: list[dict[str, Any]],
+                market: str, full_book: Book | None, full_rules: frozenset[str]) -> dict[str, Any]:
+    """① 돈을 반씩 나눠 두 방식 ② 국면 전환(평소 단순, 약세장만 판단 모듈) ③ 단순 방식에 판단 모듈 규칙을 하나씩 더하기.
+    모두 '판단 모듈 없음(단순 방식)'과 구간별로 비교합니다."""
+    simple_book, calendar, capital = run_book(series, index_rows, snapshots, market, decide=False)
+    if simple_book is None:
+        return {}
+    closes = {row["date"]: row["close"] for row in index_rows}
+    base = stats(simple_book, capital, closes, calendar)
+
+    def judged(label: str, result: dict[str, Any], note: str = "") -> dict[str, Any]:
+        text = verdict(result, base).replace(" → 빼기 검토", "").replace("도움", "단순보다 나음").replace("해로움", "단순보다 나쁨")
+        return {"label": label, "note": note, **result, "verdict": text}
+
+    rows = []
+    if full_book is not None:
+        rows.append(judged(f"① 반반: 판단 모듈 {round(BLEND_SHARE * 100)}% + 단순 {round((1 - BLEND_SHARE) * 100)}%",
+                           series_stats(blend_points(full_book, simple_book), capital), "처음 나눈 뒤 다시 맞추지 않음"))
+    rows.append(judged("② 국면 전환: 평소 단순, 약세장만 판단 모듈",
+                       run_variant(series, index_rows, snapshots, market, decide="weak", rules=full_rules),
+                       "지수가 60일 기준 약세일 때만 판단 모듈 규칙"))
+    rows.append(judged("② 국면 전환(근거 약화 매도 빼고)",
+                       run_variant(series, index_rows, snapshots, market, decide="weak", rules=full_rules - {"thesis"})))
+    rows.append(judged("③ 판단 모듈 틀만(규칙 모두 끔)",
+                       run_variant(series, index_rows, snapshots, market, rules=frozenset()),
+                       "규칙 없이 판단 모듈의 매수 순서만 — 아래 '하나씩 더하기'의 기준"))
+    for rule in TESTED_RULES:
+        rows.append(judged(f"③ 단순 + {RULE_LABELS[rule]}",
+                           run_variant(series, index_rows, snapshots, market, rules=frozenset({rule}))))
+    return {"base": {"label": "단순 방식(기준)", **base}, "rows": rows}
+
+
+# --- 출발일 바꿔 보기(11-30): 5종목에 몰아 사는 구조라 한 종목만 달라도 뒤가 통째로 달라짐(경로 의존) →
+# 한 번의 5년 결과 대신, 매달 새로 시작한 1년 운용 여러 개를 모아 '보통 얼마나·얼마나 자주 이기는지'로 봅니다.
+WINDOW_DAYS = 250   # 한 번 운용 길이(약 1년)
+WINDOW_STEP = 21    # 출발일 간격(약 한 달)
+
+
+def _median(values: list[float]) -> float | None:
+    ordered = sorted(values)
+    if not ordered:
+        return None
+    middle = len(ordered) // 2
+    return ordered[middle] if len(ordered) % 2 else (ordered[middle - 1] + ordered[middle]) / 2
+
+
+def _quantile(values: list[float], share: float) -> float | None:
+    ordered = sorted(values)
+    return ordered[min(len(ordered) - 1, int(share * len(ordered)))] if ordered else None
+
+
+def _window_result(points: list[dict[str, Any]], capital: float) -> dict[str, float]:
+    peak, worst = 0.0, 0.0
+    for point in points:
+        peak = max(peak, point["value"])
+        worst = min(worst, point["value"] / peak - 1)
+    return {"total": points[-1]["value"] / capital - 1, "max_drawdown": worst}
+
+
+def window_methods(full_rules: frozenset[str]) -> list[tuple[str, str, dict[str, Any]]]:
+    return [
+        ("simple", "단순 방식", {"decide": False}),
+        ("full", "판단 모듈 전체(지금 운용)", {"rules": full_rules}),
+        ("no_thesis", "판단 모듈 − 추천 근거 약화 매도", {"rules": full_rules - {"thesis"}}) if "thesis" in full_rules
+        else ("with_thesis", "판단 모듈 + 추천 근거 약화 매도(11-30 전 운용)", {"rules": full_rules | {"thesis"}}),
+        ("frame", "판단 모듈 틀만(규칙 끔)", {"rules": frozenset()}),
+        ("regime", "국면 전환(약세장만 판단 모듈, 근거 약화 빼고)", {"decide": "weak", "rules": full_rules - {"thesis"}}),
+    ]
+
+
+def window_study(series: dict[str, list[dict[str, Any]]], index_rows: list[dict[str, Any]], snapshots: list[dict[str, Any]],
+                 market: str, full_rules: frozenset[str], window: int = WINDOW_DAYS, step: int = WINDOW_STEP,
+                 progress=lambda text: None) -> dict[str, Any]:
+    """출발일을 step거래일씩 옮기며 window거래일씩 운용한 결과를 방식별로 모읍니다(반반 섞기는 판단 모듈 전체와 단순 방식의 평균).
+    방식별: 중앙값·평균·하위 25%·가장 나쁜 수익률, 낙폭 중앙값, 지수보다 나은 비율, 같은 출발일의 단순 방식보다 나은 비율."""
+    methods = window_methods(full_rules)
+    starts = list(range(0, len(snapshots) - window + 1, step))
+    if len(starts) < 3:
+        return {}
+    closes = {row["date"]: row["close"] for row in index_rows}
+    results: dict[str, list[dict[str, float]]] = {key: [] for key, _, _ in methods}
+    results["blend"] = []
+    index_returns, windows = [], []
+    for count, start in enumerate(starts):
+        if count % 10 == 0:
+            progress(f"출발일 바꿔 보는 중({count}/{len(starts)})")
+        chunk = snapshots[start:start + window]
+        end = chunk[-1]["date"]
+        rows = [row for row in index_rows if row["date"] <= end]
+        before = [row["date"] for row in rows if row["date"] < chunk[0]["date"]]
+        books = {}
+        for key, _, options in methods:
+            book, _, capital = run_book(series, rows, chunk, market, **options)
+            if book is None or not book.series:
+                break
+            books[key] = book
+        if len(books) != len(methods):
+            continue
+        for key, book in books.items():
+            results[key].append(_window_result(book.series, capital))
+        results["blend"].append(_window_result(blend_points(books["full"], books["simple"]), capital))
+        index_returns.append(closes[end] / closes[before[-1]] - 1 if before and closes.get(before[-1]) else None)
+        windows.append({"start": chunk[0]["date"], "end": end})
+    labels = {key: label for key, label, _ in methods}
+    labels["blend"] = f"반반(판단 모듈 {round(BLEND_SHARE * 100)}% + 단순)"
+    simple = [item["total"] for item in results["simple"]]
+    rows_out = []
+    for key in [key for key, _, _ in methods] + ["blend"]:
+        totals = [item["total"] for item in results[key]]
+        pairs = [(value, base) for value, base in zip(totals, simple)]
+        vs_index = [(value, index) for value, index in zip(totals, index_returns) if index is not None]
+        rows_out.append({
+            "key": key, "label": labels[key], "count": len(totals),
+            "median": round(_median(totals), 4), "mean": round(sum(totals) / len(totals), 4),
+            "p25": round(_quantile(totals, 0.25), 4), "worst": round(min(totals), 4),
+            "median_drawdown": round(_median([item["max_drawdown"] for item in results[key]]), 4),
+            "beat_index": round(sum(1 for value, index in vs_index if value > index) / len(vs_index), 3) if vs_index else None,
+            "beat_simple": None if key == "simple" else round(sum(1 for value, base in pairs if value > base + 0.002) / len(pairs), 3),
+            "median_vs_simple": None if key == "simple" else round(_median([value - base for value, base in pairs]), 4),
+        })
+    valid_index = [value for value in index_returns if value is not None]
+    return {"window_days": window, "step_days": step, "count": len(windows),
+            "first_start": windows[0]["start"] if windows else None, "last_end": windows[-1]["end"] if windows else None,
+            "index_median": round(_median(valid_index), 4) if valid_index else None, "rows": rows_out}
+
+
 def validate(series: dict[str, list[dict[str, Any]]], names: dict[str, str], index_rows: list[dict[str, Any]], market: str,
              progress=lambda text: None, inverse_rows: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     progress("날마다 근거 점수 매기는 중")
     snapshots = daily_snapshots(series, names)
     if len(snapshots) < 40:
         return {"error": "검증할 기간이 너무 짧습니다."}
-    full_rules = frozenset(TESTED_RULES)
+    full_rules = frozenset(TESTED_RULES) & live_rules(market)  # 지금 운용(시장별로 끈 규칙 빼고)
     progress("규칙 비교 계산 중")
     # 기준 = 지금 실제 운용(판단 모듈 전체, 새 추천 교체 끔)
     book, calendar, capital = run_book(series, index_rows, snapshots, market, rules=full_rules)
@@ -263,11 +400,21 @@ def validate(series: dict[str, list[dict[str, Any]]], names: dict[str, str], ind
              **run_variant(series, index_rows, snapshots, market, rules=full_rules, rotate=True)}]
     rules = []
     for rule in TESTED_RULES:
-        off = run_variant(series, index_rows, snapshots, market, rules=full_rules - {rule})
-        rules.append({"rule": rule, "label": RULE_LABELS[rule], "off": off, "verdict": verdict(full, off)})
+        if rule in full_rules:
+            off = run_variant(series, index_rows, snapshots, market, rules=full_rules - {rule})
+            rules.append({"rule": rule, "label": RULE_LABELS[rule], "off": off, "verdict": verdict(full, off)})
+        else:  # 지금 꺼 둔 규칙은 '다시 켰다면'(off 칸에 켠 결과, 판정은 켜면 나은지)
+            on = run_variant(series, index_rows, snapshots, market, rules=full_rules | {rule})
+            text = verdict(on, full).replace(" → 빼기 검토", "").replace("도움", "다시 켜면 나음").replace("해로움", "끈 채로 둠")
+            rules.append({"rule": rule, "label": f"{RULE_LABELS[rule]} — 지금 꺼 둠, 다시 켰다면", "off": on, "verdict": text, "currently_off": True})
+    progress("두 방식 섞기 계산 중")
+    combos = combo_study(series, index_rows, snapshots, market, book, full_rules)
+    windows = window_study(series, index_rows, snapshots, market, full_rules, progress=progress)
     progress("바꿔 볼 후보 계산 중")
     experiments = []
     for label, options in EXPERIMENTS:
+        if "thesis_r20" in options and "thesis" not in full_rules:
+            continue  # 근거 약화 매도를 꺼 둔 시장은 그 기준 바꿔 보기가 의미 없음
         result = run_variant(series, index_rows, snapshots, market, rules=full_rules, ctx_options=options)
         experiments.append({"label": label, "options": options, **result,
                             "verdict": verdict(result, full).replace(" → 빼기 검토", "").replace("도움", "바꾸면 나음").replace("해로움", "바꾸면 나쁨")})
@@ -291,34 +438,37 @@ def validate(series: dict[str, list[dict[str, Any]]], names: dict[str, str], ind
     if book is not None and inverse_rows:
         progress("약세장 인버스 ETF 비교 중")
         hedge = hedge_study(book, capital, index_rows, inverse_rows, market)
-    return {"rows": rows, "rules": rules, "experiments": experiments, "tuning": tuning, "hedge": hedge,
+    return {"rows": rows, "rules": rules, "combos": combos, "windows": windows, "experiments": experiments, "tuning": tuning, "hedge": hedge,
             "days": len(snapshots), "universe": len(series),
             "first_day": snapshots[0]["date"], "last_day": snapshots[-1]["date"]}
 
 
-VALIDATION_HISTORY_DAYS = 1150  # 달력 기준 약 3.1년 → 근거 점수용 130거래일을 빼면 약 2.5년을 검증(11-29: 1년 2구간은 기준값 판정이 뒤집혀 늘림)
+# 달력 기준 약 5.6년 → 근거 점수용 130거래일을 빼면 약 5년을 검증(2022년 하락장 포함).
+# 11-29: 1년 2구간은 기준값 판정이 뒤집혀 2.5년으로, 11-30: 상승장에서만 통하는 규칙을 거르려고 5년으로 늘림.
+VALIDATION_HISTORY_DAYS = 2050
+CANDLES_TTL = 6 * 60 * 60  # 5년치 일봉은 커서 Redis에 6시간만
 
 
 async def _long_candles(api: Any, symbol: str) -> list[dict[str, Any]]:
-    """검증용 약 3년치 일봉(시가·종가·거래량, 하루 캐시)."""
+    """검증용 약 5년치 일봉(시가·종가·거래량, 하루 캐시)."""
     from datetime import date, timedelta
 
     from .history import fetch_daily_candles
 
-    key = f"val:candles:v1:{symbol}:{date.today().isoformat()}"
+    key = f"val:candles:v2:{symbol}:{date.today().isoformat()}"
     cached = await get_json(key)
     if cached is not None:
         return cached
     today = date.today()
     candles = await fetch_daily_candles(api, symbol, today - timedelta(days=VALIDATION_HISTORY_DAYS), today)
     slim = [{"date": row["date"], "open": row.get("open"), "close": row["close"], "volume": row.get("volume")} for row in candles if row.get("close")]
-    await set_json(key, slim, RESULT_TTL)
+    await set_json(key, slim, CANDLES_TTL)
     return slim
 
 
 def _key(market: str) -> str:
     # v5: 자투리 돈이 매수 후보를 지우던 버그 고친 뒤(v4: 약 2.5년·4구간, v3: 11-29 운용 기준·약세장 방식·근거 약화 후보)
-    return f"val:result:v5:{market}:{datetime.now(KST).date().isoformat()}"
+    return f"val:result:v9:{market}:{datetime.now(KST).date().isoformat()}"  # v6: 약 5년·5구간, v7: 두 방식 섞기, v8: 출발일 바꿔 보기, v9: 국장 근거 약화 매도 끔
 
 
 async def get_validation(market: str) -> dict[str, Any] | None:

@@ -14,8 +14,9 @@ RUN pip install -r requirements.txt
 COPY app ./app
 COPY sector_map.json us_sector_map.json ./
 
-# root가 아닌 사용자로 실행
-RUN useradd --create-home --uid 1000 appuser
+# root가 아닌 사용자로 실행. 판단 재료 기록(app/archive.py)은 볼륨 /app/archive에(처음 볼륨을 만들 때 이 폴더의 주인이 그대로 옮겨짐)
+RUN useradd --create-home --uid 1000 appuser && mkdir -p /app/archive && chown appuser:appuser /app/archive
+ENV ARCHIVE_DIR=/app/archive
 USER appuser
 
 EXPOSE 9000

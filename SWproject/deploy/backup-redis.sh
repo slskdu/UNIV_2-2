@@ -22,5 +22,10 @@ docker cp market-redis:/data/dump.rdb "$DIR/redis-$stamp.rdb"
 chown "$OWNER:$OWNER" "$DIR/redis-$stamp.rdb"
 chmod 600 "$DIR/redis-$stamp.rdb"
 find "$DIR" -name 'redis-*.rdb' -mtime +"$KEEP_DAYS" -delete
+# 매일 판단 재료 기록(볼륨 market-archive) 전체를 하나로 묶어 둠(작아서 통째로; 볼륨이 없으면 건너뜀)
+if docker volume inspect market-archive >/dev/null 2>&1; then
+  docker run --rm -v market-archive:/a:ro -v "$DIR":/b alpine sh -c "tar czf /b/archive-$stamp.tgz -C /a . && chown $(id -u "$OWNER"):$(id -g "$OWNER") /b/archive-$stamp.tgz && chmod 600 /b/archive-$stamp.tgz"
+  find "$DIR" -name 'archive-*.tgz' -mtime +"$KEEP_DAYS" -delete
+fi
 echo "$(date -Is) backup ok $(du -h "$DIR/redis-$stamp.rdb" | cut -f1)" >> "$DIR/backup.log"
 chown "$OWNER:$OWNER" "$DIR/backup.log"

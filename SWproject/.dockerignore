@@ -24,3 +24,5 @@ report_screenshots/
 raw_data_viewer.py
 docker-compose*.yml
 Dockerfile
+
+archive/

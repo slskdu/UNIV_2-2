@@ -358,7 +358,7 @@ def history_context(prices: dict[str, list[dict[str, Any]]], index_candles: list
 
 def replay_book(portfolio: dict[str, Any], prices: dict[str, list[dict[str, Any]]], index_candles: list[dict[str, Any]],
                 snapshots: list[dict[str, Any]], end: str, cost: float, trail: float, arm: float, rotate: bool = False,
-                decide: bool = False, reviews: dict[str, dict[str, dict[str, str]]] | None = None,
+                decide: bool | str = False, reviews: dict[str, dict[str, dict[str, str]]] | None = None,
                 rules: frozenset[str] | None = None, min_score: float | None = None, gap: bool = False,
                 ctx_options: dict[str, Any] | None = None) -> Book | dict[str, Any]:
     """만든 날 다음 거래일부터 end까지 일봉으로 다시 계산(시가에 사고, 종가에 매도 판단).
@@ -367,6 +367,10 @@ def replay_book(portfolio: dict[str, Any], prices: dict[str, list[dict[str, Any]
     +GAP_LIMIT 넘게 높게 시작한 종목은 그날 사지 않습니다(예약 주문과 같은 규칙).
     prices에 없는 종목을 사야 하면 {"missing": [...]}를 돌려줍니다(받아서 다시 부르면 됨)."""
     created, market = portfolio["created_date"], portfolio["market"]
+    if rules is None:  # 실제 운용과 같은 규칙(시장별로 끈 규칙 빼고)
+        from .decision import live_rules
+
+        rules = live_rules(market)
     book = Book(portfolio, cost, trail, arm, rotate)
     bars = {symbol: {row["date"]: row for row in rows} for symbol, rows in prices.items()}
     previous_close = {symbol: {rows[position]["date"]: rows[position - 1]["close"] for position in range(1, len(rows))}
@@ -388,6 +392,9 @@ def replay_book(portfolio: dict[str, Any], prices: dict[str, list[dict[str, Any]
 
         open_ctx = history_context(prices, index_candles, day, False, reviews, rules, min_score, **(ctx_options or {})) if decide else None
         close_ctx = history_context(prices, index_candles, day, True, reviews, rules, min_score, **(ctx_options or {})) if decide else None
+        if decide == "weak":  # 국면 전환(검증용): 평소엔 단순 방식, 지수가 약세일 때만 판단 모듈
+            open_ctx = open_ctx if open_ctx and open_ctx.weak_market else None
+            close_ctx = close_ctx if close_ctx and close_ctx.weak_market else None
 
         def opening_buy(symbol: str, day: str = day) -> float | None:
             price = opening(symbol, day)
@@ -468,7 +475,7 @@ GAP_LIMIT = 0.03  # 갭 상승 기준(시가가 전날 종가보다 이만큼 �
 GAP_SKIP = False
 
 
-PLAN_RULES_VERSION = 4  # 판단 규칙·기준값 코드를 바꾸면 올림 → 체결 전 예약을 새 규칙으로 다시 만듦
+PLAN_RULES_VERSION = 5  # 5: 국장 근거 약화 매도 끔(11-30). 판단 규칙·기준값 코드를 바꾸면 올림 → 체결 전 예약을 새 규칙으로 다시 만듦
 
 
 def plan_signature(trail: float, rotate: bool, strategy: str = "decision") -> str:

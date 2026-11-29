@@ -1032,16 +1032,28 @@
             const experimentRows = (data.experiments || []).map(item => `<tr><td>${escapeHtml(item.label)}</td>${cell(item.total)}<td>${folds(item.folds)}</td><td>${p(item.max_drawdown)}</td><td>${item.trades ?? "-"}</td><td><strong>${escapeHtml(item.verdict)}</strong></td></tr>`).join("");
             const experimentBox = experimentRows ? `<h4 style="margin:12px 0 4px">바꿔 볼 후보 <span class="code">위 "판단 모듈 전체(지금 운용)"와 구간별로 비교 · 모든 구간에서 나을 때만 "바꾸면 나음"</span></h4>
                 <div class="table-wrap"><table class="sim-table"><thead><tr><th>후보</th><th>전체</th><th>구간별</th><th>최대 낙폭</th><th>매매 수</th><th>판정</th></tr></thead><tbody>${experimentRows}</tbody></table></div>` : "";
+            const combo = data.combos && data.combos.base ? data.combos : null;
+            const comboBox = combo ? `<h4 style="margin:12px 0 4px">두 방식 섞기 <span class="code">"단순 방식"과 구간별로 비교 · 모든 구간(또는 하나 빼고) 나을 때만 "단순보다 나음"</span></h4>
+                <div class="table-wrap"><table class="sim-table"><thead><tr><th>방식</th><th>전체</th><th>구간별(약 1년씩)</th><th>최대 낙폭</th><th>매매 수</th><th>판정</th></tr></thead><tbody>
+                <tr><td>${escapeHtml(combo.base.label)}</td>${cell(combo.base.total)}<td>${folds(combo.base.folds)}</td><td>${p(combo.base.max_drawdown)}</td><td>${combo.base.trades ?? "-"}</td><td>기준</td></tr>
+                ${combo.rows.map(item => `<tr><td>${escapeHtml(item.label)}${item.note ? `<br><span class="code">${escapeHtml(item.note)}</span>` : ""}</td>${cell(item.total)}<td>${folds(item.folds)}</td><td>${p(item.max_drawdown)}</td><td>${item.trades ?? "-"}</td><td><strong>${escapeHtml(item.verdict)}</strong></td></tr>`).join("")}</tbody></table></div>` : "";
+            const win = data.windows && data.windows.rows ? data.windows : null;
+            const share = value => value === null || value === undefined ? "-" : `${Math.round(value * 100)}%`;
+            const windowBox = win ? `<h4 style="margin:12px 0 4px">출발일 바꿔 보기 <span class="code">${escapeHtml(win.first_start || "")} ~ ${escapeHtml(win.last_end || "")} 사이 약 ${Math.round(win.step_days / 21)}달마다 새로 시작한 ${win.window_days}거래일(약 1년) 운용 ${win.count}번 · 같은 기간 지수 중앙값 ${p(win.index_median)} · 5종목에 몰아 사서 한 번의 결과는 운이 크게 섞이므로 '보통'과 '얼마나 자주'를 봄</span></h4>
+                <div class="table-wrap"><table class="sim-table"><thead><tr><th>방식</th><th>1년 수익 중앙값</th><th>평균</th><th>나쁜 쪽 25%</th><th>가장 나쁨</th><th>낙폭 중앙값</th><th>지수보다 나은 비율</th><th>단순보다 나은 비율</th><th>단순 대비 중앙값</th></tr></thead><tbody>
+                ${win.rows.map(item => `<tr><td>${escapeHtml(item.label)}</td>${cell(item.median)}${cell(item.mean)}${cell(item.p25)}${cell(item.worst)}<td>${p(item.median_drawdown)}</td><td>${share(item.beat_index)}</td><td><strong>${item.key === "simple" ? "기준" : share(item.beat_simple)}</strong></td>${item.key === "simple" ? "<td>-</td>" : cell(item.median_vs_simple)}</tr>`).join("")}</tbody></table></div>` : "";
             const hedge = data.hedge;
             const hedgeBox = hedge ? `<h4 style="margin:12px 0 4px">약세장 인버스 ETF(${escapeHtml(hedge.name)} ${escapeHtml(hedge.symbol)}) 더하기 <span class="code">지수가 60일선·20일선 모두 아래면 다음 날 시가에 놀고 있는 현금으로 사고, 20일선 위로 올라오거나 최대 보유 기간이 되면 팜 · 같은 기간 ETF 자체 ${p(hedge.etf_return)}</span></h4>
-                <div class="table-wrap"><table class="sim-table"><thead><tr><th>비중 · 최대 보유</th><th>전체</th><th>구간별(4)</th><th>최대 낙폭</th><th>인버스 매매·보유일</th><th>판정</th></tr></thead><tbody>
+                <div class="table-wrap"><table class="sim-table"><thead><tr><th>비중 · 최대 보유</th><th>전체</th><th>구간별(약 1년씩)</th><th>최대 낙폭</th><th>인버스 매매·보유일</th><th>판정</th></tr></thead><tbody>
                 <tr><td>인버스 없음(지금 운용)</td>${cell(hedge.base.total)}<td>${folds(hedge.base.folds)}</td><td>${p(hedge.base.max_drawdown)}</td><td>-</td><td>기준</td></tr>
                 ${hedge.rows.map(item => `<tr><td>${Math.round(item.fraction * 100)}% · ${item.max_hold}일</td>${cell(item.total)}<td>${folds(item.folds)}</td><td>${p(item.max_drawdown)}</td><td>${item.hedge_trades}번 · ${item.hedged_days}일</td><td><strong>${escapeHtml(item.verdict)}</strong></td></tr>`).join("")}</tbody></table></div>` : "";
             const tuneRows = data.tuning.map(tune => `<tr><td>${escapeHtml(tune.name)}</td><td>${tune.current}</td><td>${tune.chosen}</td><td class="${pctClass(tune.chosen_second)}">${p(tune.chosen_second)}</td><td class="${pctClass(tune.current_second)}">${p(tune.current_second)}</td><td class="code">${tune.rows.map(item => `${item.value}: 앞 ${p(item.first)} / 뒤 ${p(item.second)}`).join(" · ")}</td></tr>`).join("");
-            root.innerHTML = `<p class="code">${escapeHtml(data.first_day)} ~ ${escapeHtml(data.last_day)} · ${data.days}거래일 · 표본 ${data.universe}종목 · 4구간(각 구간 끝: ${escapeHtml((first.fold_ends || []).join(", "))}) · ${escapeHtml(data.finished_at || "")} 계산</p>
-                <div class="table-wrap"><table class="sim-table"><thead><tr><th>방식</th><th>전체</th><th>구간별(4)</th><th>최대 낙폭</th><th>매매 수</th></tr></thead><tbody>${data.rows.map(row).join("")}${indexRow}</tbody></table></div>
-                <h4 style="margin:12px 0 4px">규칙을 하나씩 껐다면 <span class="code">위 "판단 모듈 전체"와 구간별로 비교 · 4구간 모두(또는 3구간) 같은 방향일 때만 판정</span></h4>
-                <div class="table-wrap"><table class="sim-table"><thead><tr><th>끈 규칙</th><th>전체</th><th>구간별(4)</th><th>매매 수</th><th>판정</th></tr></thead><tbody>${ruleRows}</tbody></table></div>
+            root.innerHTML = `<p class="code">${escapeHtml(data.first_day)} ~ ${escapeHtml(data.last_day)} · ${data.days}거래일 · 표본 ${data.universe}종목 · ${(first.fold_ends || []).length}구간(각 구간 끝: ${escapeHtml((first.fold_ends || []).join(", "))}) · ${escapeHtml(data.finished_at || "")} 계산</p>
+                <div class="table-wrap"><table class="sim-table"><thead><tr><th>방식</th><th>전체</th><th>구간별(약 1년씩)</th><th>최대 낙폭</th><th>매매 수</th></tr></thead><tbody>${data.rows.map(row).join("")}${indexRow}</tbody></table></div>
+                <h4 style="margin:12px 0 4px">규칙을 하나씩 껐다면 <span class="code">위 "판단 모듈 전체"와 구간별로 비교 · 모든 구간(또는 하나 빼고) 같은 방향일 때만 판정</span></h4>
+                <div class="table-wrap"><table class="sim-table"><thead><tr><th>끈 규칙</th><th>전체</th><th>구간별(약 1년씩)</th><th>매매 수</th><th>판정</th></tr></thead><tbody>${ruleRows}</tbody></table></div>
+                ${windowBox}
+                ${comboBox}
                 ${experimentBox}
                 <h4 style="margin:12px 0 4px">기준값 <span class="code">앞 절반에서 가장 좋은 값을 골라, 뒤 절반에서 지금 값과 비교</span></h4>
                 <div class="table-wrap"><table class="sim-table"><thead><tr><th>기준</th><th>지금</th><th>앞 절반 최고</th><th>그 값의 뒤 절반</th><th>지금 값의 뒤 절반</th><th>값별 결과</th></tr></thead><tbody>${tuneRows}</tbody></table></div>
@@ -1067,11 +1079,15 @@
             const byId = new Map(items.map(item => [item.id, item]));
             const pairs = items.filter(item => item.managed?.ab?.role === "decision" && byId.has(item.managed.ab.pair));
             const since = item => item.value !== undefined && item.managed?.ab?.value ? item.value / item.managed.ab.value - 1 : null;
-            const abRows = pairs.map(item => { const twin = byId.get(item.managed.ab.pair); const a = since(item), b = since(twin); const gap = a === null || b === null ? null : b - a;
-                return `<tr><td>${escapeHtml(item.market === "KR" ? "국장" : "미장")} ${escapeHtml(label[item.source] || item.source)}</td><td class="${pctClass(a)}">${a === null ? "-" : pct(a)}</td><td class="${pctClass(b)}">${b === null ? "-" : pct(b)}</td><td class="${pctClass(gap)}">${gap === null ? "-" : `${gap > 0 ? "+" : ""}${(gap * 100).toFixed(2)}%p`}</td><td>${(item.trades || []).filter(trade => trade.time && trade.time.slice(0, 16) >= item.managed.ab.date).length} / ${(twin.trades || []).filter(trade => trade.time && trade.time.slice(0, 16) >= item.managed.ab.date).length}</td></tr>`; }).join("");
+            // 지수 그대로 보유(11-30): 나눈 날 직전 종가 기준 지수 수익률 — 자동 운용이 지수를 사서 두는 것보다 나은지
+            const indexSince = item => { const points = item.series || []; const cut = String(item.managed.ab.date).slice(0, 10);
+                const base = points.filter(point => point.date <= cut && point.index_value).pop(); const last = points[points.length - 1];
+                return base && last && last.index_value ? last.index_value / base.index_value - 1 : null; };
+            const abRows = pairs.map(item => { const twin = byId.get(item.managed.ab.pair); const a = since(item), b = since(twin); const gap = a === null || b === null ? null : b - a; const idx = indexSince(item);
+                return `<tr><td>${escapeHtml(item.market === "KR" ? "국장" : "미장")} ${escapeHtml(label[item.source] || item.source)}</td><td class="${pctClass(a)}">${a === null ? "-" : pct(a)}</td><td class="${pctClass(b)}">${b === null ? "-" : pct(b)}</td><td class="${pctClass(idx)}">${idx === null ? "-" : pct(idx)}</td><td class="${pctClass(gap)}">${gap === null ? "-" : `${gap > 0 ? "+" : ""}${(gap * 100).toFixed(2)}%p`}</td><td>${(item.trades || []).filter(trade => trade.time && trade.time.slice(0, 16) >= item.managed.ab.date).length} / ${(twin.trades || []).filter(trade => trade.time && trade.time.slice(0, 16) >= item.managed.ab.date).length}</td></tr>`; }).join("");
             const abBox = abRows ? `<div class="briefing-card" style="margin-top:10px"><h4>A/B 비교: 판단 모듈 vs 단순 방식 <span class="code">${escapeHtml(pairs[0].managed.ab.date)}에 같은 상태(보유·현금)로 나눈 뒤 수익률 · 단순 방식이 앞서면 +</span></h4>
-                <div class="table-wrap"><table class="sim-table"><thead><tr><th>짝</th><th>판단 모듈</th><th>단순 방식</th><th>차이</th><th>매매 수</th></tr></thead><tbody>${abRows}</tbody></table></div>
-                <p class="analysis-meta" style="text-align:left;margin-top:6px">2.5년 검증에서는 단순 방식이 국장 4구간 모두·미장 3/4구간에서 나았지만(검증의 추천은 기술 지표 점수), 실제 AI 추천으로도 그런지 몇 주 이상 지켜봅니다.</p></div>` : "";
+                <div class="table-wrap"><table class="sim-table"><thead><tr><th>짝</th><th>판단 모듈</th><th>단순 방식</th><th>지수 그대로 보유</th><th>차이(단순−판단)</th><th>매매 수</th></tr></thead><tbody>${abRows}</tbody></table></div>
+                <p class="analysis-meta" style="text-align:left;margin-top:6px">5년 검증에서는 국장은 단순 방식이 앞서고, 미장은 두 방식이 비슷하며 둘 다 S&amp;P 500을 사서 두는 것보다 못한 때가 많았습니다(검증의 추천은 기술 지표 점수, 판단 모듈 검증 카드 참고). 11-30부터 국장 판단 모듈은 '추천 근거 약화 매도'를 끔. 실제 AI 추천으로도 그런지 몇 주 이상 지켜봅니다.</p></div>` : "";
             return abBox + `<div class="briefing-card" style="margin-top:10px"><h4>내 가상 포트폴리오 ${items.length}개 <span class="code">최대 50개 · 이름을 누르면 아래 카드로 이동</span></h4>
                 <div class="table-wrap"><table class="sim-table"><thead><tr><th>이름</th><th>시장</th><th>방식</th><th>기간</th><th>상태</th><th>수익률</th><th>지수 대비</th></tr></thead><tbody>${rows}</tbody></table></div></div>`;
         }

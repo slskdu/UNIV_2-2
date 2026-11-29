@@ -20,7 +20,7 @@ from zoneinfo import ZoneInfo
 
 from . import notify
 from .briefing import KST, MARKET_GAUGES
-from .decision import RISK_KINDS, Context, ai_review, metrics, snapshot_info
+from .decision import RISK_KINDS, Context, ai_review, live_rules, metrics, snapshot_info
 from .exit_signals import TRAIL_ARM
 from .managed import (
     check_prices,
@@ -220,12 +220,12 @@ async def tick_market(api: TossApiClient, market: str, entries: list[dict[str, A
         review = await ai_review(market.upper(), positions, weak)
         await set_json(review_key(market, day), review, REVIEW_TTL)
         await safe_remember(market, events_from_review(review, positions, now_text, day, weak))
-    ctx = Context(weak_market=weak, flows=flows, review=review, late=is_late(market, now), halt_drawdown=HALT_DRAWDOWN,
+    ctx = Context(weak_market=weak, flows=flows, review=review, late=is_late(market, now), halt_drawdown=HALT_DRAWDOWN, rules=live_rules(market),
                   tech=lambda symbol: metrics([row["close"] for row in candles.get(symbol, [])]))
     # 예약 주문 체결용: 오늘 시가·전날 종가, 판단은 전날 종가까지의 흐름으로(예약을 만든 기준과 같게)
     opens = {symbol: {"open": rows[-1].get("open") or rows[-1]["close"], "prev_close": rows[-2]["close"] if len(rows) > 1 else None}
              for symbol, rows in candles.items() if rows and rows[-1]["date"] == day}
-    plan_ctx = Context(weak_market=weak, flows=flows, review=review, late=True,
+    plan_ctx = Context(weak_market=weak, flows=flows, review=review, late=True, rules=live_rules(market),
                        tech=lambda symbol: metrics([row["close"] for row in candles.get(symbol, []) if row["date"] < day]))
     new_trades: list[dict[str, Any]] = []
     for entry in entries:
@@ -344,7 +344,7 @@ async def plan_market(api: TossApiClient, market: str, entries: list[dict[str, A
         # 장 마감 뒤 점검이라 가격은 그날 종가: 판단한 날은 마지막 장 날짜로 남깁니다
         last_day = max((rows[-1]["date"] for rows in candles.values() if rows), default=for_day)
         await safe_remember(market, events_from_review(review, positions, now_text, last_day, weak))
-    ctx = Context(weak_market=weak, flows=flows, review=review, late=True,
+    ctx = Context(weak_market=weak, flows=flows, review=review, late=True, rules=live_rules(market),
                   tech=lambda symbol: metrics([row["close"] for row in candles.get(symbol, [])]))
     for entry in todo:
         trail, rotate = managed_params(entry["portfolio"])
@@ -353,6 +353,37 @@ async def plan_market(api: TossApiClient, market: str, entries: list[dict[str, A
                                               TRAIL_ARM, rotate, None if strategy == "simple" else ctx, strategy)
         entry["changed"] = True
     return len(todo)
+
+
+ARCHIVE_DELAY = timedelta(minutes=40)  # 장 마감(session_close) 뒤 이만큼 지나고 그날 최종 추천 기록이 끝난 뒤
+_archive_tasks: dict[str, asyncio.Task] = {}
+
+
+async def maybe_archive(api: TossApiClient, market: str, now: datetime) -> None:
+    """장이 끝난 뒤 하루 한 번 판단 재료 기록(app/archive.py)을 백그라운드로 시작(5분 확인을 막지 않게)."""
+    from .archive import archive_market
+
+    if market_session(market, now)[0] or market in _archive_tasks:
+        return
+    day = price_day(market, now)
+    if now < session_close(market.upper(), day) + ARCHIVE_DELAY:
+        return
+    if not await redis.set(f"archive:done:{market}:{day}", now.strftime("%H:%M"), nx=True, ex=3 * 24 * 3600):
+        return
+
+    async def job() -> None:
+        try:
+            result = await archive_market(api, market, day)
+            logger.info("feature archive saved: %s %s %s", market, day, {key: result[key] for key in ("stocks", "failed", "bytes")})
+        except TossMaintenanceError:
+            await redis.delete(f"archive:done:{market}:{day}")  # 점검 끝나면 다시
+        except Exception:
+            await redis.delete(f"archive:done:{market}:{day}")
+            logger.exception("feature archive failed: %s %s", market, day)
+
+    task = asyncio.create_task(job())
+    _archive_tasks[market] = task
+    task.add_done_callback(lambda _: _archive_tasks.pop(market, None))
 
 
 async def run_once(api: TossApiClient, now: datetime | None = None) -> int:
@@ -373,6 +404,7 @@ async def run_once(api: TossApiClient, now: datetime | None = None) -> int:
                 logger.info("close report sent: %s", market)
         except Exception:
             logger.exception("close report failed: %s", market)
+        await maybe_archive(api, market, now)
     for market in ("kr", "us"):
         # 처음 한 번: 이미 쌓인 하루 추천 기록으로 종목별 판단 기록을 채움
         if await redis.set(f"stock:memory:backfilled:v1:{market}", now.strftime("%Y-%m-%d %H:%M"), nx=True):
