@@ -345,12 +345,13 @@ def history_context(prices: dict[str, list[dict[str, Any]]], index_candles: list
     """일봉으로 다시 계산할 때 그 시점에 알 수 있던 자료로 만든 판단 자료(시가 판단은 전날까지, 종가 판단은 그날까지).
     분야 흐름은 지난 기록이 없어 쓰지 않고, AI 점검은 그날 남긴 것이 있으면 씁니다."""
     from .decision import ALL_RULES, metrics
-    from .simulation import market_is_weak
+    from .simulation import WEAK_HISTORY, market_is_weak
 
     def upto(rows: list[dict[str, Any]]) -> list[float]:
         return [row["close"] for row in rows if (row["date"] <= day if include_day else row["date"] < day)]
 
-    weak = market_is_weak(upto(index_candles)[-60:])
+    weak_rule = options.pop("weak_rule", None)  # 약세장 판단 방식 바꿔 보기(검증)
+    weak = market_is_weak(upto(index_candles)[-WEAK_HISTORY:], weak_rule)
     return Context(weak_market=bool(weak), late=include_day, review=(reviews or {}).get(day, {}),
                    tech=lambda symbol: metrics(upto(prices.get(symbol, []))[-61:]),
                    rules=frozenset(ALL_RULES) if rules is None else rules, min_score=min_score, **options)

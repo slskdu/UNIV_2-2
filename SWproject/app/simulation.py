@@ -43,12 +43,46 @@ WEAK_MARKET_FRACTION = 0.5  # 약세장(지수가 60일 평균선 아래)이면 
 SHORT_HOLD = 5
 
 
-def market_is_weak(index_closes: list[float]) -> bool | None:
-    """지수 종가(과거→최신)가 60일 평균선 아래면 약세장. 자료가 모자라면 None."""
+# 약세장 판단 방식(12-01 검증용 후보, app/validation.weak_study). 운용은 WEAK_RULE.
+WEAK_RULES = {
+    "ma60": "60일선 아래(지금)",
+    "ma20_ma60": "20일선·60일선 모두 아래(반등하면 빨리 풂)",
+    "ma60_falling": "60일선 아래 + 60일선이 20일 전보다 낮음(하락 추세)",
+    "ma120": "120일선 아래(더 긴 추세)",
+    "drawdown10": "60일 최고점보다 10% 넘게 아래",
+    "never": "약세장 판단 안 함",
+}
+WEAK_RULE = "ma60"
+WEAK_HISTORY = 140  # 가장 긴 방식(120일선)에 필요한 종가 수
+
+
+def _ma(closes: list[float], days: int, end: int = 0) -> float | None:
+    window = closes[len(closes) - days - end: len(closes) - end]
+    return sum(window) / days if len(window) == days and len(closes) - days - end >= 0 else None
+
+
+def market_is_weak(index_closes: list[float], rule: str | None = None) -> bool | None:
+    """지수 종가(과거→최신)로 약세장인지(기본: 60일 평균선 아래). 자료가 모자라면 None."""
+    rule = rule or WEAK_RULE
     closes = [value for value in index_closes if value]
+    if rule == "never":
+        return False
     if len(closes) < 60:
         return None
-    return closes[-1] < sum(closes[-60:]) / 60
+    last, ma60 = closes[-1], _ma(closes, 60)
+    if rule == "ma60":
+        return last < ma60
+    if rule == "ma20_ma60":
+        return last < ma60 and last < _ma(closes, 20)
+    if rule == "ma60_falling":
+        before = _ma(closes, 60, end=20)
+        return last < ma60 and (before is not None and ma60 < before)
+    if rule == "ma120":
+        ma120 = _ma(closes, 120)
+        return None if ma120 is None else last < ma120
+    if rule == "drawdown10":
+        return last < max(closes[-60:]) * 0.9
+    raise ValueError(f"unknown weak rule: {rule}")
 
 
 def history_metrics(closes: list[float]) -> dict[str, float | None]:

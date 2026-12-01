@@ -1768,6 +1768,20 @@ class PortfolioRuleTest(unittest.IsolatedAsyncioTestCase):
         thesis = next(rule for rule in result["rules"] if rule["rule"] == "thesis")
         self.assertTrue(thesis.get("currently_off"))
         self.assertFalse(any("thesis_r20" in item["options"] for item in result["experiments"]))
+        # 약세장 기준 비교: 후보마다 5년 결과, 지금 기준(ma60)은 '기준'이고 판단 모듈 전체와 같은 결과
+        from app.simulation import WEAK_RULES, market_is_weak
+
+        weak = result["weak"]
+        self.assertEqual([row["rule"] for row in weak["rows"]], list(WEAK_RULES))
+        current = next(row for row in weak["rows"] if row["rule"] == "ma60")
+        self.assertEqual((current["verdict"], current["total"]), ("기준", full["total"]))
+        falling = [100.0] * 60 + [100 - day for day in range(1, 41)]   # 계속 내림
+        rebound = falling + [60 + day for day in range(1, 11)]      # 20일선 위로 반등했지만 60일선 아래
+        self.assertTrue(market_is_weak(falling, "ma60") and market_is_weak(falling, "ma20_ma60") and market_is_weak(falling, "drawdown10"))
+        self.assertTrue(market_is_weak(rebound, "ma60"))
+        self.assertFalse(market_is_weak(rebound, "ma20_ma60"))
+        self.assertFalse(market_is_weak(falling, "never"))
+        self.assertIsNone(market_is_weak(falling[:90], "ma120"))
 
     def test_inverse_hedge_overlay(self):
         from app.managed import Book
@@ -2045,6 +2059,20 @@ class PortfolioRuleTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(virtual.managed_strategy(twin), "simple")
         self.assertEqual(virtual.managed_strategy(saved["aaaaaaaaaaaa"]), "decision")
         self.assertNotEqual(plan_signature(0.12, False, "simple"), plan_signature(0.12, False, "decision"))
+        # 그림자(12-01): 판단 모듈 원본(ab.role=decision)만 복제, 약세장 기준만 다름, 다시 만들면 건너뜀
+        fake.data[virtual._key("alice")] = json.dumps(list(saved.values()))
+        with mock.patch.object(virtual, "redis", fake), \
+                mock.patch.object(virtual, "get_json", new=mock.AsyncMock(side_effect=lambda key: json.loads(fake.data[key]) if key in fake.data else None)):
+            shadows = await virtual.create_weak_shadows("alice")
+            again = await virtual.create_weak_shadows("alice")
+        self.assertEqual((len(shadows), again), (1, []))
+        shadow = shadows[0]
+        self.assertEqual((shadow["managed"]["strategy"], shadow["managed"]["weak_rule"]), ("decision", "ma60_falling"))
+        self.assertEqual((shadow["managed"]["ab"]["pair"], shadow["managed"]["ab"]["role"]), ("aaaaaaaaaaaa", "weak_shadow"))
+        self.assertEqual(virtual.managed_plan_key(shadow), "decision+weak=ma60_falling")
+        self.assertEqual(virtual.managed_plan_key(saved["aaaaaaaaaaaa"]), "decision")  # 원본 예약 서명은 그대로
+        shadow_ledger = json.loads(fake.data[virtual.ledger_key("alice", shadow["id"])])
+        self.assertEqual((shadow_ledger["held"], shadow_ledger["run_id"]), (ledger["held"], shadow["managed"]["run_id"]))
 
     async def test_set_rotate_keeps_ledger(self):
         import json

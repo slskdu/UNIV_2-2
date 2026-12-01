@@ -42,7 +42,7 @@ logger = logging.getLogger(__name__)
 MAX_PORTFOLIOS = 50
 NAME_MAX = 40
 MAX_PICKS = 5  # 통합 추천이 없던 예전 결과에서 쓰는 기본 수
-MANAGED_LOOKBACK_DAYS = 120  # 자동 운용: 지수 60거래일 평균선(시장 약세)을 보려면 만든 날보다 이만큼 앞부터 일봉이 필요
+MANAGED_LOOKBACK_DAYS = 150  # 12-01: 120→150(약세장 '60일선 하락' 기준은 지수 80거래일 필요).  자동 운용: 지수 60거래일 평균선(시장 약세)을 보려면 만든 날보다 이만큼 앞부터 일봉이 필요
 MAX_COUNT = 40  # 종목 수를 직접 정할 때(API)의 안전 상한. 화면은 추천이 고른 수를 그대로 씁니다.
 PRICE_TTL = 5 * 60  # 장중에는 일봉의 오늘 봉이 현재가로 바뀌므로 5분마다 새로 받습니다
 
@@ -430,6 +430,51 @@ def ledger_value(ledger: dict[str, Any], cost: float = COST) -> float:
                                                for item in (ledger.get("held") or {}).values())
 
 
+WEAK_SHADOW_RULE = "ma60_falling"
+
+
+async def create_weak_shadows(username: str, rule: str = WEAK_SHADOW_RULE, suffix: str = " · 하락 추세 약세장") -> list[dict[str, Any]]:
+    """그림자 포트폴리오(12-01): 판단 모듈 포트폴리오(A/B 원본)마다 지금 상태 그대로 복제해, 약세장 판단 방식만 rule로 바꿔 함께 운용.
+    managed["ab"] = {date, value(나눈 때 평가액), pair(원본 id), role: "weak_shadow"} — 원본의 그 뒤 수익률과 비교합니다.
+    이미 같은 rule의 그림자가 있는 원본은 건너뜁니다."""
+    from .simulation import WEAK_RULES
+
+    if rule not in WEAK_RULES:
+        raise ValueError(f"알 수 없는 약세장 기준: {rule}")
+    items = await list_portfolios(username)
+    today = datetime.now(KST).strftime("%Y-%m-%d %H:%M")
+    done = {(item.get("managed") or {}).get("ab", {}).get("pair") for item in items
+            if (item.get("managed") or {}).get("ab", {}).get("role") == "weak_shadow" and item["managed"].get("weak_rule") == rule}
+    shadows, ledgers, group_map = [], {}, {}
+    for item in items:
+        managed = item.get("managed")
+        if not managed or (managed.get("ab") or {}).get("role") != "decision" or item["id"] in done:
+            continue
+        ledger = await get_json(ledger_key(username, item["id"]))
+        if not ledger or ledger.get("run_id") != managed.get("run_id"):
+            continue
+        shadow_id, run_id = uuid.uuid4().hex[:12], uuid.uuid4().hex[:12]
+        if item.get("group") and item["group"] not in group_map:
+            group_map[item["group"]] = uuid.uuid4().hex[:8]
+        shadow = json.loads(json.dumps(item, ensure_ascii=False))
+        shadow.update(id=shadow_id, name=clean_name(f"{item.get('name') or default_name(item['market'], item['source'], date.fromisoformat(item['created_date']))}{suffix}"),
+                      group=group_map.get(item.get("group")) if item.get("group") else None)
+        shadow["managed"] = {**managed, "strategy": "decision", "weak_rule": rule, "run_id": run_id, "since": today[:10],
+                             "ab": {"date": today, "value": round(ledger_value(ledger), 2), "pair": item["id"], "role": "weak_shadow"}}
+        shadow_ledger = {**json.loads(json.dumps(ledger, ensure_ascii=False)), "run_id": run_id, "notices": [], "updated_at": None}
+        shadow_ledger.pop("plan", None)
+        shadows.append(shadow)
+        ledgers[shadow_id] = shadow_ledger
+    if not shadows:
+        return []
+    if len(items) + len(shadows) > MAX_PORTFOLIOS:
+        raise ValueError(f"가상 포트폴리오는 {MAX_PORTFOLIOS}개까지입니다.")
+    for shadow_id, ledger in ledgers.items():
+        await redis.set(ledger_key(username, shadow_id), json.dumps(ledger, ensure_ascii=False))
+    await redis.set(_key(username), json.dumps(items + shadows, ensure_ascii=False))
+    return shadows
+
+
 async def create_ab_twins(username: str, suffix: str = " · 단순 방식") -> list[dict[str, Any]]:
     """A/B 비교(11-29): 자동 운용 포트폴리오마다 지금 상태(보유·현금·기록) 그대로 복제한 '단순 방식' 쌍둥이를 만듭니다.
     원본은 판단 모듈, 쌍둥이는 고점 대비 하락으로만 팔기. 둘 다 managed["ab"]에 나눈 날·그때 평가액·짝을 남겨 그 뒤 수익률을 비교합니다.
@@ -576,6 +621,17 @@ def evaluate(portfolio: dict[str, Any], prices: dict[str, list[dict[str, Any]]],
 def ledger_key(username: str, portfolio_id: str) -> str:
     """자동 운용 장중 매매 장부(app/managed_live.py가 장중 5분마다 갱신)."""
     return f"vp:ledger:v1:{username}:{portfolio_id}"
+
+
+def managed_weak_rule(portfolio: dict[str, Any]) -> str | None:
+    """이 포트폴리오만 쓰는 약세장 판단 방식(simulation.WEAK_RULES). None이면 운용 기본(simulation.WEAK_RULE)."""
+    return (portfolio.get("managed") or {}).get("weak_rule")
+
+
+def managed_plan_key(portfolio: dict[str, Any]) -> str:
+    """예약 서명에 넣는 운용 방식(방식 + 약세장 기준). 바뀌면 예약을 다시 만듦."""
+    rule = managed_weak_rule(portfolio)
+    return managed_strategy(portfolio) + (f"+weak={rule}" if rule else "")
 
 
 def managed_strategy(portfolio: dict[str, Any]) -> str:

@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import logging
 from datetime import datetime, time, timedelta
@@ -44,7 +45,9 @@ from .virtual import (
     ledger_key,
     list_portfolios,
     managed_params,
+    managed_plan_key,
     managed_strategy,
+    managed_weak_rule,
     replay_managed,
     session_close,
 )
@@ -209,7 +212,8 @@ async def tick_market(api: TossApiClient, market: str, entries: list[dict[str, A
         return 0  # 오늘 봉이 하나도 없으면 휴장일
     flow_data = await get_json(f"insight:sector-flow:{market.lower()}") or {}
     flows = {sector["name"]: sector.get("flow") for sector in flow_data.get("sectors", []) if sector.get("name")}
-    weak = bool(market_is_weak([row["close"] for row in candles.get(index_symbol, [])]))
+    index_closes = [row["close"] for row in candles.get(index_symbol, [])]
+    weak = bool(market_is_weak(index_closes))
     ready = [snapshot for snapshot in usable_snapshots(history, "all") if (snapshot.get("generated_at") or f"{snapshot['date']} 23:59") <= now_text]
     latest = ready[-1] if ready else None
     review = await get_json(review_key(market, day))
@@ -234,6 +238,11 @@ async def tick_market(api: TossApiClient, market: str, entries: list[dict[str, A
         strategy = managed_strategy(portfolio)
         # 단순 방식(A/B 비교용)은 판단 모듈 없이: 고점 대비 하락으로만 팔고, 판 돈으로 추천 순서대로 삼(비상 정지·분할 대응은 같음)
         entry_ctx, entry_plan_ctx = (None, None) if strategy == "simple" else (ctx, plan_ctx)
+        entry_weak = weak
+        if entry_ctx is not None and managed_weak_rule(portfolio):  # 그림자: 약세장 판단 방식만 다름
+            entry_weak = bool(market_is_weak(index_closes, managed_weak_rule(portfolio)))
+            entry_ctx = dataclasses.replace(ctx, weak_market=entry_weak)
+            entry_plan_ctx = dataclasses.replace(plan_ctx, weak_market=entry_weak)
         before = len(entry["ledger"].get("trades") or [])
         # 분할·병합 반영, 믿기 어려운 가격의 종목은 이번 확인에서 빼기
         entry["ledger"], suspicious = check_prices(entry["ledger"], candles, day, market, now_text)
@@ -241,7 +250,7 @@ async def tick_market(api: TossApiClient, market: str, entries: list[dict[str, A
         entry_opens = {symbol: bar for symbol, bar in opens.items() if symbol not in suspicious}
         plan = entry["ledger"].get("plan")
         if plan and not plan.get("executed") and plan.get("for_day", day) <= day:
-            if plan.get("signature") != plan_signature(trail, rotate, strategy):
+            if plan.get("signature") != plan_signature(trail, rotate, managed_plan_key(portfolio)):
                 # 예약을 만든 뒤 설정이 바뀜(장이 열리기 전에 다시 만들 틈이 없었음): 옛 예약은 버리고 장중 판단에 맡김
                 logger.info("stale plan dropped: %s %s", portfolio["id"], plan.get("signature"))
                 entry["ledger"] = {**entry["ledger"], "plan": {**plan, "executed": True, "executed_at": now_text, "dropped": True, "orders": []}}
@@ -251,7 +260,7 @@ async def tick_market(api: TossApiClient, market: str, entries: list[dict[str, A
         state = live_tick(entry["ledger"], portfolio, entry_quotes, history, day, now_text, COST, trail, TRAIL_ARM, rotate, entry_ctx,
                           halt_drawdown=HALT_DRAWDOWN)
         entry["ledger"] = {**entry["ledger"], **state, "updated_at": now_text,
-                           "context": {"weak_market": weak, "late": ctx.late, "review_count": len(review)}}
+                           "context": {"weak_market": entry_weak, "late": ctx.late, "review_count": len(review)}}
         entry["changed"] = True
         new_trades += entry["ledger"]["trades"][before:]
     if new_trades:
@@ -320,7 +329,7 @@ async def plan_market(api: TossApiClient, market: str, entries: list[dict[str, A
         plan = entry["ledger"].get("plan") or {}
         trail, rotate = managed_params(entry["portfolio"])
         if (plan and not plan.get("executed") and plan.get("for_day") == for_day and plan.get("based_on") == latest_id(entry["portfolio"])
-                and plan.get("signature") == plan_signature(trail, rotate, managed_strategy(entry["portfolio"]))):
+                and plan.get("signature") == plan_signature(trail, rotate, managed_plan_key(entry["portfolio"]))):
             continue  # 이미 최신 추천·지금 설정으로 만든 예약이 있음(설정이 바뀌었으면 다시 만듦)
         todo.append(entry)
     if not todo:
@@ -332,7 +341,8 @@ async def plan_market(api: TossApiClient, market: str, entries: list[dict[str, A
     closes = {symbol: rows[-1]["close"] for symbol, rows in candles.items() if rows and symbol != index_symbol}
     flow_data = await get_json(f"insight:sector-flow:{market.lower()}") or {}
     flows = {sector["name"]: sector.get("flow") for sector in flow_data.get("sectors", []) if sector.get("name")}
-    weak = bool(market_is_weak([row["close"] for row in candles.get(index_symbol, [])]))
+    index_closes = [row["close"] for row in candles.get(index_symbol, [])]
+    weak = bool(market_is_weak(index_closes))
     review = await get_json(review_key(market, for_day))
     if review is None:
         # 다음 장 AI 점검을 장 마감 뒤에 미리(그 결과를 예약 매도에 넣고, 다음 장 첫 확인 때는 다시 부르지 않음)
@@ -349,8 +359,12 @@ async def plan_market(api: TossApiClient, market: str, entries: list[dict[str, A
     for entry in todo:
         trail, rotate = managed_params(entry["portfolio"])
         strategy = managed_strategy(entry["portfolio"])
+        entry_ctx = None if strategy == "simple" else ctx
+        rule = managed_weak_rule(entry["portfolio"])
+        if entry_ctx is not None and rule:
+            entry_ctx = dataclasses.replace(ctx, weak_market=bool(market_is_weak(index_closes, rule)))
         entry["ledger"]["plan"] = plan_orders(entry["ledger"], entry["portfolio"], closes, history, for_day, now_text, COST, trail,
-                                              TRAIL_ARM, rotate, None if strategy == "simple" else ctx, strategy)
+                                              TRAIL_ARM, rotate, entry_ctx, managed_plan_key(entry["portfolio"]))
         entry["changed"] = True
     return len(todo)
 
