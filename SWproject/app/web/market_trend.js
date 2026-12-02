@@ -1011,7 +1011,7 @@
                 // "세 가지 모두 비교"로 함께 만든 포트폴리오는 비교 표를 먼저 보여 줍니다.
                 const groups = new Map();
                 data.portfolios.forEach(portfolio => { const key = portfolio.group || portfolio.id; if (!groups.has(key)) groups.set(key, []); groups.get(key).push(portfolio); });
-                list.innerHTML = portfolioSummary(data.portfolios) + [...groups.values()].map(items => (items.length > 1 ? compareTable(items, data.fx_now) : "") + items.map(portfolio => portfolioCard(portfolio, data.fx_now)).join("")).join("");
+                list.innerHTML = methodSummary(data.methods) + portfolioSummary(data.portfolios) + [...groups.values()].map(items => (items.length > 1 ? compareTable(items, data.fx_now) : "") + items.map(portfolio => portfolioCard(portfolio, data.fx_now)).join("")).join("");
             } catch (error) { list.innerHTML = `<p class="error">${escapeHtml(error.message)}</p>`; }
         }
         function renderScorecard(root, data) {
@@ -1019,6 +1019,59 @@
             root.innerHTML = `<p class="code">${data.first_day ? `${escapeHtml(data.first_day)}부터 ` : ""}${data.symbols}종목 · 판단 ${data.events}건 · 판단 뒤 ${data.horizon}거래일 기준(채점은 그 기간이 지난 판단만)</p>
                 <div class="table-wrap"><table class="sim-table"><thead><tr><th>판단</th><th>판단 수</th><th>채점</th><th>평균 수익률</th><th>지수 대비</th><th>맞은 비율</th></tr></thead><tbody>${rows}</tbody></table></div>
                 <p class="analysis-meta" style="text-align:left;margin-top:6px">채점된 판단이 적으면(수십 건 미만) 우연일 수 있습니다. 2~4주 쌓인 뒤 추천 판단에 반영할 예정입니다.</p>`;
+        }
+        function jobPending(root, data) {
+            if (data.status === "done") return false;
+            root.innerHTML = `<p class="analysis-meta" style="text-align:left">${data.status === "error" ? "실패: " : ""}${escapeHtml(data.progress || "")}</p>`;
+            return true;
+        }
+        // ⑤ 실제 AI 추천 검증
+        function renderRecCheck(root, data) {
+            if (jobPending(root, data)) return;
+            const horizons = data.horizons || [1, 5, 20];
+            const p = value => value === null || value === undefined ? "-" : pct(value);
+            const share = value => value === null || value === undefined ? "-" : `${Math.round(value * 100)}%`;
+            const cells = stats => !stats || !stats.count ? `<td colspan="4" class="code">아직 없음</td>`
+                : `<td class="${pctClass(stats.mean)}">${p(stats.mean)}</td><td class="${pctClass(stats.excess)}"><strong>${p(stats.excess)}</strong></td><td>${share(stats.beat_index)}</td><td>${stats.count}건·${stats.days}일${stats.small ? ' <span class="chip">표본 적음</span>' : ""}</td>`;
+            const rows = (data.rows || []).map(row => `<tr><td>${escapeHtml(row.label)}</td>${horizons.map(h => cells(row.horizons[String(h)])).join("")}</tr>`).join("");
+            root.innerHTML = `<p class="code">추천 기록 ${data.snapshots}일치 · 산 날 ${escapeHtml(data.first_entry || "-")} ~ ${escapeHtml(data.last_entry || "-")} · 지수 ${escapeHtml(data.index_name || "")} · ${escapeHtml(data.finished_at || "")} 계산${data.pending ? ` · 아직 장이 안 열린 추천 ${data.pending}일 제외` : ""}</p>
+                <div class="table-wrap"><table class="sim-table"><thead><tr><th rowspan="2">추천 종류</th>${horizons.map(h => `<th colspan="4">${h}거래일 뒤</th>`).join("")}</tr>
+                <tr>${horizons.map(() => "<th>평균</th><th>지수 대비</th><th>지수보다 나은 비율</th><th>표본</th>").join("")}</tr></thead><tbody>${rows}</tbody></table></div>
+                <p class="analysis-meta" style="text-align:left;margin-top:6px">표본 = 종목×날짜 관측 수와 추천한 날 수. 관측 ${data.small_sample}건 미만이거나 추천한 날이 ${data.small_days}일 미만이면 '표본 적음'(우연일 수 있음). '기술 지표 상위 5'는 ④ 검증에서 추천 대신 쓴 방식으로, 같은 날 같은 표본(60종목)에서 골랐습니다.</p>`;
+        }
+        // ⑥ 근거별 성적표
+        function renderFactorCard(root, data) {
+            if (jobPending(root, data)) return;
+            const horizons = data.horizons || [1, 5, 20];
+            const p = value => value === null || value === undefined ? "-" : pct(value);
+            const share = value => value === null || value === undefined ? "-" : `${Math.round(value * 100)}%`;
+            const statCells = stats => !stats || !stats.count ? `<td colspan="2" class="code">-</td>`
+                : `<td class="${pctClass(stats.excess)}">${p(stats.excess)}</td><td>${share(stats.beat_index)} <span class="code">(${stats.count})</span>${stats.small ? ' <span class="chip">적음</span>' : ""}</td>`;
+            const spread = feature => horizons.map(h => feature.spread[String(h)] !== undefined ? `<span class="${pctClass(feature.spread[String(h)])}">${h}일 ${p(feature.spread[String(h)])}</span>` : "").filter(Boolean).join("<br>") || "-";
+            const rows = (data.features || []).map(feature => feature.buckets.map((bucket, index) => `<tr>${index === 0 ? `<td rowspan="${feature.buckets.length}" style="text-align:left">${escapeHtml(feature.label)}</td>` : ""}<td style="text-align:center;white-space:nowrap">${escapeHtml(bucket.bucket)}</td>${horizons.map(h => statCells(bucket.horizons[String(h)])).join("")}${index === 0 ? `<td rowspan="${feature.buckets.length}" style="white-space:nowrap">${spread(feature)}</td>` : ""}</tr>`).join("")).join("");
+            const graded = horizons.map(h => `${h}거래일 ${(data.graded_days || {})[String(h)] || 0}일`).join(" · ");
+            const days = data.archive_days || [];
+            root.innerHTML = `<p class="code">판단 재료 기록 ${days.length}일(${escapeHtml(days[0] || "-")} ~ ${escapeHtml(days[days.length - 1] || "-")}) · 채점된 날: ${graded} · ${escapeHtml(data.finished_at || "")} 계산</p>
+                <div class="table-wrap"><table class="sim-table"><thead><tr><th rowspan="2">근거</th><th rowspan="2">신호</th>${horizons.map(h => `<th colspan="2">${h}거래일 뒤</th>`).join("")}<th rowspan="2">+와 −의 차이</th></tr>
+                <tr>${horizons.map(() => "<th>지수 대비 평균</th><th>지수보다 나은 비율(건수)</th>").join("")}</tr></thead><tbody>${rows || `<tr><td colspan="${3 + horizons.length * 2}" class="code">아직 채점할 기록이 없습니다.</td></tr>`}</tbody></table></div>
+                <p class="analysis-meta" style="text-align:left;margin-top:6px">신호 +는 근거 점수를 올리는 쪽, −는 내리는 쪽입니다(예: 변동성 −는 변동성이 크다는 뜻). '+와 −의 차이'가 꾸준히 +이면 그 근거가 실제로 통한 것입니다. 관측 ${data.small_sample}건 미만은 '적음'. 지금은 기록이 며칠뿐이라 가중치는 바꾸지 않습니다.</p>`;
+        }
+        // ⑦ 전략 후보 비교
+        function renderStrategies(root, data) {
+            if (jobPending(root, data)) return;
+            const p = value => value === null || value === undefined ? "-" : pct(value);
+            const cell = value => `<td class="${pctClass(value)}">${p(value)}</td>`;
+            const share = value => value === null || value === undefined ? "-" : `${Math.round(value * 100)}%`;
+            const folds = values => (values || []).map(value => `<span class="${pctClass(value)}">${p(value)}</span>`).join(" / ");
+            const fullRows = data.rows.map(row => `<tr><td class="code" style="text-align:left">${escapeHtml(row.group)}</td><td style="text-align:left">${escapeHtml(row.label)}</td>${cell(row.total)}<td>${folds(row.folds)}</td><td>${p(row.max_drawdown)}</td><td>${row.trades ?? "-"}</td><td><strong>${escapeHtml(row.verdict)}</strong></td></tr>`).join("");
+            const win = data.windows || {};
+            const winRows = (win.rows || []).map(row => `<tr><td class="code" style="text-align:left">${escapeHtml(row.group || "")}</td><td style="text-align:left">${escapeHtml(row.label)}</td>${cell(row.median)}${cell(row.p25)}${cell(row.worst)}<td>${p(row.median_drawdown)}</td><td><strong>${row.key === "index" ? "-" : share(row.beat_index)}</strong></td><td>${row.key === win.base ? "기준" : share(row.beat_simple)}</td>${row.key === win.base ? "<td>-</td>" : cell(row.median_vs_simple)}</tr>`).join("");
+            root.innerHTML = `<p class="code">${escapeHtml(data.first_day)} ~ ${escapeHtml(data.last_day)} · ${data.days}거래일 · 표본 ${data.universe}종목 · 지수 ${escapeHtml(data.index_name || "")} · ${escapeHtml(data.finished_at || "")} 계산 · 운용 중인 포트폴리오에는 적용하지 않음</p>
+                <h4 style="margin:8px 0 4px">5년 한 번 <span class="code">구간별(약 1년씩) 판정은 '판단 모듈(지금 운용)'과 비교</span></h4>
+                <div class="table-wrap"><table class="sim-table"><thead><tr><th>묶음</th><th>후보</th><th>5년 전체</th><th>구간별</th><th>최대 낙폭</th><th>매매 수</th><th>판정</th></tr></thead><tbody>${fullRows}</tbody></table></div>
+                <h4 style="margin:12px 0 4px">매달 출발한 1년 운용 ${win.count || 0}번 <span class="code">같은 기간 지수 중앙값 ${p(win.index_median)} · 지수보다 나은 비율이 핵심</span></h4>
+                <div class="table-wrap"><table class="sim-table"><thead><tr><th>묶음</th><th>후보</th><th>1년 수익 중앙값</th><th>나쁜 쪽 25%</th><th>가장 나쁨</th><th>낙폭 중앙값</th><th>지수보다 나은 비율</th><th>지금보다 나은 비율</th><th>지금 대비 중앙값</th></tr></thead><tbody>${winRows}</tbody></table></div>
+                <p class="analysis-meta" style="text-align:left;margin-top:6px">추천은 ④와 같이 기술 지표 점수 상위 종목(실제 AI 추천 아님), 지금 상장 종목만 표본(생존 편향). 지수 섞기는 처음 나눈 비율을 다시 맞추지 않음. '통째 교체'는 정해진 날에만 추천을 새로 보고 빠진 종목을 팔아 새 추천으로 바꿈(고점 대비 매도 없음).</p>`;
         }
         function renderValidation(root, data) {
             if (data.status !== "done") { root.innerHTML = `<p class="analysis-meta" style="text-align:left">${data.status === "error" ? "실패: " : ""}${escapeHtml(data.progress || "")}</p>`; return; }
@@ -1076,6 +1129,32 @@
                 : '<p class="code">아직 이 종목에 대한 판단 기록이 없습니다.</p>';
         }
         // 내 가상 포트폴리오 전체를 한 표로. 이름을 누르면 그 카드로 이동합니다.
+        // 세 방식 비교 요약(12-03, 성과 발표용): 나눈 때부터 지금까지 수익률·지수 대비·최대 낙폭·매매 수·현금 비중
+        function methodSummary(summary) {
+            if (!summary || !(summary.groups || []).length) return "";
+            const source = { all: "통합", ai: "AI만", theme: "테마만" };
+            const marketName = market => market === "KR" ? "국장" : "미장";
+            const p = value => value === null || value === undefined ? "-" : pct(value);
+            const cell = value => `<td class="${pctClass(value)}">${p(value)}</td>`;
+            const share = value => value === null || value === undefined ? "-" : `${Math.round(value * 100)}%`;
+            const line = (row, first, span) => `<tr>${first ? `<td rowspan="${span}" style="text-align:left">${first}</td>` : ""}<td style="text-align:left">${escapeHtml(row.label)}</td>${cell(row.return)}${row.key === "index" ? "<td>-</td><td>-</td><td>-</td><td>-</td>" : `${cell(row.excess)}<td>${p(row.max_drawdown)}</td><td>${row.trades ?? "-"}</td><td>${share(row.cash_ratio)}</td>`}</tr>`;
+            const block = (rows, title) => rows.map((row, index) => line(row, index === 0 ? title : "", rows.length)).join("");
+            const title = group => `${marketName(group.market)} ${escapeHtml(source[group.source] || group.source || "")}`;
+            const abRows = summary.groups.map(group => block(group.rows.filter(row => !row.shadow_pair), title(group))).join("");
+            const shadowGroups = summary.groups.filter(group => group.rows.some(row => row.shadow_pair));
+            const shadowRows = shadowGroups.map(group => block(group.rows.filter(row => row.shadow_pair), title(group))).join("");
+            const totals = (summary.totals || []).map(row => `<tr><td>${marketName(row.market)} 합계</td><td style="text-align:left">${escapeHtml(row.label)}${row.shadow_pair ? " (그림자와 비교)" : ""}</td>${cell(row.return)}<td>${row.trades}</td><td>${share(row.cash_ratio)}</td><td class="code">${escapeHtml(row.since)}~</td></tr>`).join("");
+            const head = `<thead><tr><th>포트폴리오</th><th>방식</th><th>수익률</th><th>지수 대비</th><th>최대 낙폭</th><th>매매 수</th><th>현금 비중</th></tr></thead>`;
+            const abSince = summary.groups[0].rows[0].since;
+            const shadowSince = shadowGroups.length ? shadowGroups[0].rows.find(row => row.shadow_pair).since : "";
+            return `<div class="briefing-card" style="margin-top:10px" id="method-summary"><h4>세 방식 비교 요약 <span class="code">같은 추천으로 함께 운용 · 장부 기준(장중이면 지금 가격) · 지수 대비 = 같은 기간 지수 수익률과의 차이</span></h4>
+                <p class="code" style="margin:4px 0">① 판단 모듈 vs 단순 방식 vs 지수: ${escapeHtml(abSince)}(A/B 나눈 때)부터</p>
+                <div class="table-wrap"><table class="sim-table">${head}<tbody>${abRows}</tbody></table></div>
+                ${shadowRows ? `<p class="code" style="margin:8px 0 4px">② 약세장 기준 그림자: ${escapeHtml(shadowSince)}(그림자 나눈 때)부터 — 둘 다 판단 모듈, 약세장으로 보는 기준만 다름</p>
+                <div class="table-wrap"><table class="sim-table">${head}<tbody>${shadowRows}</tbody></table></div>` : ""}
+                ${totals ? `<p class="code" style="margin:8px 0 4px">시장별 합계(포트폴리오 3개 평가액 합)</p><div class="table-wrap"><table class="sim-table"><thead><tr><th>시장</th><th>방식</th><th>수익률</th><th>매매 수</th><th>현금 비중</th><th>기준</th></tr></thead><tbody>${totals}</tbody></table></div>` : ""}
+                <p class="analysis-meta" style="text-align:left;margin-top:6px">최대 낙폭은 나눈 때 평가액부터 하루하루 평가액(장 마감 기준) 중 가장 많이 빠진 폭입니다. 몇 주 이상 지켜봐야 의미가 있습니다.</p></div>`;
+        }
         function portfolioSummary(items) {
             const label = { all: "통합", ai: "AI만", theme: "테마만" };
             const state = { pending: "체결 대기", active: "진행 중", finished: "종료" };
@@ -1279,6 +1358,25 @@
                     }
                 } catch (error) { root.innerHTML = `<p class="error">${escapeHtml(error.message)}</p>`; }
                 button.disabled = false;
+            } else if (action === "research" || action === "strategies") {
+                const target = action === "strategies" ? "st" : button.dataset.target;
+                const root = document.getElementById(`${target}-result`);
+                const market = document.getElementById(`${target}-market`).value;
+                const url = action === "strategies" ? `/api/v1/validation/strategies?market=${encodeURIComponent(market)}`
+                    : `/api/v1/research/${encodeURIComponent(button.dataset.kind)}?market=${encodeURIComponent(market)}`;
+                const render = action === "strategies" ? renderStrategies : button.dataset.kind === "recs" ? renderRecCheck : renderFactorCard;
+                button.disabled = true;
+                try {
+                    let data = await fetchJson(url);
+                    if (data.status === "none" || data.status === "error") data = await sendJson(url, undefined, "POST");
+                    render(root, data);
+                    for (let tries = 0; data.status === "running" && tries < 720; tries++) {  // 최대 1시간, 5초마다 확인
+                        await new Promise(resolve => setTimeout(resolve, 5000));
+                        data = await fetchJson(url);
+                        render(root, data);
+                    }
+                } catch (error) { root.innerHTML = `<p class="error">${escapeHtml(error.message)}</p>`; }
+                button.disabled = false;
             } else if (action === "memory") {
                 const root = document.getElementById(`mem-${button.dataset.id}`);
                 if (root.dataset.symbol === button.dataset.symbol && !root.hidden) { root.hidden = true; return; }
@@ -1365,8 +1463,9 @@
         }
         // 추천 성과 검증: ① 과거 데이터 시뮬레이션(백테스트) ② 실제 추천 기록 추적.
         let simulationTimer = null, simulationRequest = 0;
-        const pct = value => value === null || value === undefined ? "-" : `${value > 0 ? "+" : ""}${(value * 100).toFixed(2)}%`;
-        const pctClass = value => value > 0 ? "positive" : value < 0 ? "negative" : "";
+        const nearZero = value => Math.abs(value) < 0.00005;
+        const pct = value => value === null || value === undefined ? "-" : nearZero(value) ? "0.00%" : `${value > 0 ? "+" : ""}${(value * 100).toFixed(2)}%`;
+        const pctClass = value => value === null || value === undefined || nearZero(value) ? "" : value > 0 ? "positive" : value < 0 ? "negative" : "";
         function validationShell() {
             return `<h3>추천 성과 검증</h3>
                 <div class="briefing-card"><h4>① 시뮬레이션 (과거 약 1년 데이터)</h4>

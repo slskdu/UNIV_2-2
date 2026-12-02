@@ -24,6 +24,7 @@ from ..virtual import (
     delete_portfolio,
     evaluate_portfolios,
     latest_recommendations,
+    method_summary,
     next_tuesday,
     rename_portfolio,
     virtual_backtest,
@@ -89,7 +90,7 @@ async def portfolios(request: Request, user: dict = Depends(current_user)):
     except TossApiError as error:
         raise HTTPException(status_code=502, detail="토스 API 호출에 실패했습니다.") from error
     rate = await usd_krw_rate(request.app.state.toss_api) if any(item["currency"] == "USD" for item in items) else None
-    return {"portfolios": items, "fx_now": rate["mid"] if rate else None}
+    return {"portfolios": items, "fx_now": rate["mid"] if rate else None, "methods": method_summary(items)}
 
 
 class PortfolioInput(BaseModel):

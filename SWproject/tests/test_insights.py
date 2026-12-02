@@ -2143,3 +2143,145 @@ class DailyRecordTest(unittest.TestCase):
         self.assertIsNone(due_record_session("kr", at(21, 16, 0)))  # 토요일
         self.assertEqual(due_record_session("us", at(21, 7, 0)), "2026-11-20")  # 토요일 아침 = 금요일 미장
         self.assertIsNone(due_record_session("us", at(23, 7, 0)))  # 월요일 아침: 일요일 미장 없음
+
+
+class Week14ResearchTest(unittest.TestCase):
+    """14주차(12-03): 실제 추천 검증·근거별 성적표·미장 전략 후보·세 방식 비교 요약."""
+
+    @staticmethod
+    def _days(count: int, start: date = date(2026, 1, 5)) -> list[str]:
+        days, day = [], start
+        while len(days) < count:
+            if day.weekday() < 5:
+                days.append(day.isoformat())
+            day += timedelta(days=1)
+        return days
+
+    def test_entry_day_follows_snapshot_timing(self):
+        from app.research import entry_day
+
+        days = ["2026-11-26", "2026-11-27", "2026-11-30"]
+        # 국장: 장 마감 뒤(15:45) 기록 → 다음 장(11-30)부터 쓸 수 있음 → 11-27 종가에 산 것으로
+        self.assertEqual(entry_day({"date": "2026-11-27", "generated_at": "2026-11-27 15:45"}, days, "KR"), "2026-11-27")
+        # 미장: 한국 아침(06:45) 기록 → 그날 밤 장부터 → 직전 미국 장(11-27) 종가
+        self.assertEqual(entry_day({"date": "2026-11-28", "generated_at": "2026-11-28 06:45"}, ["2026-11-26", "2026-11-27", "2026-11-28"], "US"),
+                         "2026-11-27")
+        self.assertIsNone(entry_day({"date": "2026-11-30", "generated_at": "2026-11-30 15:45"}, days, "KR"))  # 아직 다음 장 없음
+
+    def test_recommendation_study(self):
+        import random
+
+        from app.research import Prices, recommendation_study
+
+        days = self._days(300)
+        rng = random.Random(3)
+
+        def walk(drift: float) -> list[dict]:
+            price, rows = 100.0, []
+            for day in days:
+                price *= 1 + drift + rng.uniform(-0.002, 0.002)
+                rows.append({"date": day, "close": round(price, 4), "volume": 1000})
+            return rows
+
+        candles = {f"S{i:02d}": walk(0.0) for i in range(12)}
+        candles["UP"] = [{"date": day, "close": 100 * 1.01 ** position, "volume": 1000} for position, day in enumerate(days)]
+        index_rows = [{"date": day, "close": 100.0} for day in days]
+        prices = Prices(candles, index_rows)
+        entry = days[260]
+        snapshot = {"date": entry, "generated_at": f"{entry} 15:45",
+                    "items": [{"symbol": "UP", "kind": "ai_pick"}, {"symbol": "UP", "kind": "combined"}, {"symbol": "S00", "kind": "risk"}]}
+        result = recommendation_study([snapshot], prices, sorted(candles), "KR")
+        rows = {row["kind"]: row for row in result["rows"]}
+        one = rows["ai_pick"]["horizons"]["1"]
+        self.assertAlmostEqual(one["mean"], 0.01, places=3)
+        self.assertAlmostEqual(one["excess"], 0.01, places=3)  # 지수가 그대로라 수익률 = 지수 대비
+        self.assertEqual((one["count"], one["days"], one["beat_index"], one["small"]), (1, 1, 1.0, True))
+        self.assertGreater(rows["ai_pick"]["horizons"]["20"]["mean"], 0.2)
+        self.assertIn("tech_top", rows)
+        self.assertEqual(rows["universe"]["horizons"]["1"]["count"], 13)
+        self.assertEqual(result["first_entry"], entry)
+
+    def test_factor_scorecard(self):
+        from app.research import Prices, factor_scorecard
+
+        days = self._days(30)
+        candles = {"A": [{"date": day, "close": 100 + position} for position, day in enumerate(days)],
+                   "B": [{"date": day, "close": 100 - position} for position, day in enumerate(days)]}
+        prices = Prices(candles, [{"date": day, "close": 100.0} for day in days])
+        archives = [{"day": days[2], "stocks": {
+            "A": {"date": days[2], "factors": {"momentum": 1, "volatility": 0}, "score": 70, "foreign_net5": 10, "roles": ["ai_pick"],
+                  "news": {"positive": 3, "negative": 1, "relevant_count": 4}},
+            "B": {"date": days[2], "factors": {"momentum": -1, "volatility": 0}, "score": 30, "foreign_net5": -5, "roles": []}}}]
+        result = factor_scorecard(archives, prices)
+        features = {feature["key"]: feature for feature in result["features"]}
+        momentum = {bucket["bucket"]: bucket["horizons"]["1"] for bucket in features["factor:momentum"]["buckets"]}
+        self.assertGreater(momentum["+"]["excess"], 0)
+        self.assertLess(momentum["−"]["excess"], 0)
+        self.assertGreater(features["factor:momentum"]["spread"]["1"], 0)
+        self.assertEqual(features["factor:momentum"]["label"], "20일 수익률(모멘텀)")
+        self.assertEqual({bucket["bucket"] for bucket in features["recommended"]["buckets"]}, {"추천됨", "추천 안 됨"})
+        self.assertEqual({bucket["bucket"] for bucket in features["score"]["buckets"]}, {"60점 이상", "45점 미만"})
+        self.assertIn("news_tone", features)
+        self.assertEqual(result["graded_days"]["20"], 1)
+        self.assertTrue(momentum["+"]["small"])
+
+    def test_method_summary(self):
+        from app.virtual import method_summary
+
+        def item(id_: str, role: str, pair: str, since: str, base: float, value: float, series: list, **extra):
+            return {"id": id_, "market": "KR", "source": "ai", "name": id_, "value": value, "cash_left": value / 2, "series": series,
+                    "trades": [{"time": "2026-11-30 10:00"}, {"time": "2026-11-20 10:00"}],
+                    "managed": {"ab": {"role": role, "pair": pair, "date": since, "value": base}, **extra}}
+
+        series = [{"date": "2026-11-27", "value": 100.0, "index_value": 1000.0}, {"date": "2026-11-30", "value": 90.0, "index_value": 1100.0},
+                  {"date": "2026-12-01", "value": 95.0, "index_value": 1050.0}]
+        items = [item("d", "decision", "s", "2026-11-29 23:17", 100.0, 99.0, series),
+                 item("s", "simple", "d", "2026-11-29 23:17", 100.0, 110.0, series),
+                 item("w", "weak_shadow", "d", "2026-12-01 23:42", 95.0, 96.9, series, weak_rule="ma60_falling")]
+        summary = method_summary(items)
+        rows = summary["groups"][0]["rows"]
+        decision, simple, index = rows[0], rows[1], rows[2]
+        self.assertEqual((decision["key"], simple["key"], index["key"]), ("decision", "simple", "index"))
+        self.assertAlmostEqual(decision["return"], -0.01)
+        self.assertAlmostEqual(index["return"], 0.05)  # 11-27 종가(나누기 전) → 12-01
+        self.assertAlmostEqual(simple["excess"], 0.05)
+        self.assertAlmostEqual(decision["max_drawdown"], -0.1)  # 100 → 90
+        self.assertEqual((decision["trades"], decision["cash_ratio"]), (1, 0.5))  # 나누기 전 매매는 빼고
+        shadow_rows = [row for row in rows if row.get("shadow_pair")]
+        self.assertEqual([row["key"] for row in shadow_rows], ["decision", "shadow", "index"])
+        self.assertAlmostEqual(shadow_rows[1]["return"], 0.02)
+        self.assertAlmostEqual(shadow_rows[2]["return"], 0.0)  # 국장 12-01 종가는 그림자를 나누기 전
+        totals = {(row["key"], row["shadow_pair"]): row for row in summary["totals"]}
+        self.assertAlmostEqual(totals[("simple", False)]["return"], 0.1)
+
+    def test_strategy_study(self):
+        import random
+
+        from app.validation import strategy_study
+
+        rng = random.Random(11)
+        days = self._days(420, date(2024, 1, 1))
+
+        def walk(drift: float) -> list[dict]:
+            price, rows = 100.0, []
+            for day in days:
+                opened = price * (1 + rng.uniform(-0.01, 0.01))
+                price = max(1.0, opened * (1 + drift + rng.uniform(-0.03, 0.03)))
+                rows.append({"date": day, "open": round(opened, 2), "close": round(price, 2), "volume": 1000})
+            return rows
+
+        series = {f"S{i:02d}": walk(rng.uniform(-0.002, 0.003)) for i in range(14)}
+        index = walk(0.0005)
+        result = strategy_study(series, {symbol: symbol for symbol in series}, index, "US", window=60, step=30)
+        rows = {row["key"]: row for row in result["rows"]}
+        self.assertEqual(rows["decision"]["verdict"], "기준")
+        for key in ("simple", "index", "simple_idx50", "simple_idx70", "decision_idx50", "simple_top8", "simple_top10",
+                    "simple_trail15", "simple_trail20", "monthly10", "quarterly10", "trend", "top10_idx50"):
+            self.assertIn("total", rows[key], key)
+        # 지수 섞기(다시 맞추지 않음) = 두 결과를 비율대로 더한 것
+        expected = 0.5 * rows["simple"]["total"] + 0.5 * rows["index"]["total"]
+        self.assertAlmostEqual(rows["simple_idx50"]["total"], expected, places=3)
+        windows = result["windows"]
+        self.assertGreaterEqual(windows["count"], 3)
+        self.assertEqual(windows["base"], "decision")
+        self.assertTrue(all(row["group"] for row in windows["rows"]))

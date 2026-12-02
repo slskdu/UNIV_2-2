@@ -49,8 +49,8 @@ TRAIL_GRID = (0.08, 0.10, 0.12, 0.15)
 SCORE_GRID = (45, 50, 55, 60)
 
 
-def daily_snapshots(series: dict[str, list[dict[str, Any]]], names: dict[str, str], start: int = MIN_HISTORY) -> list[dict[str, Any]]:
-    """날마다 장 시작 전 추천: 전날까지의 일봉으로 근거 점수 상위 TOP개(ai_pick)·하위 RISK개(risk)."""
+def daily_scores(series: dict[str, list[dict[str, Any]]], start: int = MIN_HISTORY) -> dict[str, dict[str, float]]:
+    """날마다 장 시작 전(전날까지의 일봉) 종목별 근거 점수: {날짜: {종목: 점수}}."""
     scores: dict[str, dict[str, float]] = {}
     for symbol, rows in series.items():
         rows = [row for row in rows if row.get("close")]
@@ -58,15 +58,25 @@ def daily_snapshots(series: dict[str, list[dict[str, Any]]], names: dict[str, st
             score = compute_signals(rows[max(0, position - SCORE_LOOKBACK):position])["score"]
             if score is not None:
                 scores.setdefault(rows[position]["date"], {})[symbol] = score
+    return scores
+
+
+def snapshots_from_scores(scores: dict[str, dict[str, float]], names: dict[str, str], top: int = TOP, risk: int = RISK) -> list[dict[str, Any]]:
+    """점수 상위 top개(ai_pick)·하위 risk개(risk)를 그날 장 시작 전 추천으로."""
     snapshots = []
     for day in sorted(scores):
         ranked = sorted(scores[day].items(), key=lambda item: (-item[1], item[0]))
         if len(ranked) < TOP + RISK:
             continue
-        items = [{"symbol": symbol, "name": names.get(symbol, symbol), "kind": "ai_pick", "evidence": score} for symbol, score in ranked[:TOP]]
-        items += [{"symbol": symbol, "name": names.get(symbol, symbol), "kind": "risk", "evidence": score} for symbol, score in ranked[-RISK:]]
+        items = [{"symbol": symbol, "name": names.get(symbol, symbol), "kind": "ai_pick", "evidence": score} for symbol, score in ranked[:top]]
+        items += [{"symbol": symbol, "name": names.get(symbol, symbol), "kind": "risk", "evidence": score} for symbol, score in ranked[-risk:]]
         snapshots.append({"date": day, "generated_at": f"{day} 08:00", "items": items})
     return snapshots
+
+
+def daily_snapshots(series: dict[str, list[dict[str, Any]]], names: dict[str, str], start: int = MIN_HISTORY, top: int = TOP) -> list[dict[str, Any]]:
+    """날마다 장 시작 전 추천: 전날까지의 일봉으로 근거 점수 상위 top개(ai_pick)·하위 RISK개(risk)."""
+    return snapshots_from_scores(daily_scores(series, start), names, top)
 
 
 FOLDS = 5  # 검증 기간을 이만큼 구간으로(약 1년씩) 나눠, 규칙이 여러 구간에서 같은 방향으로 도움이 됐는지 봄
@@ -366,11 +376,20 @@ def window_study(series: dict[str, list[dict[str, Any]]], index_rows: list[dict[
         windows.append({"start": chunk[0]["date"], "end": end})
     labels = {key: label for key, label, _ in methods}
     labels["blend"] = f"반반(판단 모듈 {round(BLEND_SHARE * 100)}% + 단순)"
-    simple = [item["total"] for item in results[base]]
+    order = [key for key, _, _ in methods] + (["blend"] if blend else [])
+    return _summarize_windows(results, index_returns, windows, base, labels, order, window, step)
+
+
+def _summarize_windows(results: dict[str, list[dict[str, float]]], index_returns: list[float | None], windows: list[dict[str, str]],
+                       base: str, labels: dict[str, str], order: list[str], window: int, step: int) -> dict[str, Any]:
+    """출발일별 결과 → 방식별 중앙값·평균·하위 25%·가장 나쁨·낙폭 중앙값·지수보다 나은 비율·같은 출발일의 base보다 나은 비율."""
+    reference = [item["total"] for item in results[base]]
     rows_out = []
-    for key in [key for key, _, _ in methods] + (["blend"] if blend else []):
+    for key in order:
         totals = [item["total"] for item in results[key]]
-        pairs = [(value, base) for value, base in zip(totals, simple)]
+        if not totals:
+            continue
+        pairs = list(zip(totals, reference))
         vs_index = [(value, index) for value, index in zip(totals, index_returns) if index is not None]
         rows_out.append({
             "key": key, "label": labels[key], "count": len(totals),
@@ -378,13 +397,160 @@ def window_study(series: dict[str, list[dict[str, Any]]], index_rows: list[dict[
             "p25": round(_quantile(totals, 0.25), 4), "worst": round(min(totals), 4),
             "median_drawdown": round(_median([item["max_drawdown"] for item in results[key]]), 4),
             "beat_index": round(sum(1 for value, index in vs_index if value > index) / len(vs_index), 3) if vs_index else None,
-            "beat_simple": None if key == base else round(sum(1 for value, base in pairs if value > base + 0.002) / len(pairs), 3),
-            "median_vs_simple": None if key == base else round(_median([value - base for value, base in pairs]), 4),
+            "beat_simple": None if key == base else round(sum(1 for value, other in pairs if value > other + 0.002) / len(pairs), 3),
+            "median_vs_simple": None if key == base else round(_median([value - other for value, other in pairs]), 4),
         })
     valid_index = [value for value in index_returns if value is not None]
     return {"window_days": window, "step_days": step, "count": len(windows),
             "first_start": windows[0]["start"] if windows else None, "last_end": windows[-1]["end"] if windows else None,
             "index_median": round(_median(valid_index), 4) if valid_index else None, "base": base, "rows": rows_out}
+
+
+# --- 미장 전략 다시 보기(12-03): 지수 섞기·종목 수·보유 기간·지수 추세 ---------------------------------
+# 판단 모듈·단순 방식 모두 5년·매달 출발 1년 운용에서 S&P 500을 못 이겨 후보를 같은 틀로 비교(운용에는 적용하지 않음).
+TREND_MA = 200   # 지수 추세 추종: 지수가 200일선 위면 지수를 들고, 아래면 현금
+INDEX_SHARES = (0.5, 0.7)
+
+
+def strategy_methods(full_rules: frozenset[str]) -> list[dict[str, Any]]:
+    """비교 후보. book = 장부로 운용(top: 추천 종목 수, every: 추천을 이 거래일마다만 새로 봄), derive = 다른 결과로 만듦."""
+    methods = [
+        {"key": "decision", "group": "지금", "label": "판단 모듈(지금 운용)", "book": {"rules": full_rules}},
+        {"key": "simple", "group": "지금", "label": "단순 방식(5종목)", "book": {"decide": False}},
+        {"key": "index", "group": "지금", "label": "지수 그대로 보유", "derive": ("index",)},
+    ]
+    for share in INDEX_SHARES:
+        methods += [{"key": f"simple_idx{round(share * 100)}", "group": "a) 지수 섞기", "label": f"지수 {round(share * 100)}% + 단순 방식 {round((1 - share) * 100)}%",
+                     "derive": ("blend", "simple", share)},
+                    {"key": f"decision_idx{round(share * 100)}", "group": "a) 지수 섞기", "label": f"지수 {round(share * 100)}% + 판단 모듈 {round((1 - share) * 100)}%",
+                     "derive": ("blend", "decision", share)}]
+    methods += [
+        {"key": "simple_top8", "group": "b) 종목 수", "label": "단순 방식 8종목", "book": {"decide": False}, "top": 8},
+        {"key": "simple_top10", "group": "b) 종목 수", "label": "단순 방식 10종목", "book": {"decide": False}, "top": 10},
+        {"key": "simple_trail15", "group": "c) 보유 기간", "label": "단순 방식, 고점 대비 −15%에 팔기(더 오래 보유)", "book": {"decide": False, "trail": 0.15}},
+        {"key": "simple_trail20", "group": "c) 보유 기간", "label": "단순 방식, 고점 대비 −20%에 팔기", "book": {"decide": False, "trail": 0.20}},
+        {"key": "monthly10", "group": "c) 보유 기간", "label": "한 달(21거래일)마다 상위 10종목으로 통째 교체", "book": {"decide": False, "rotate": True, "trail": 1.0},
+         "top": 10, "every": 21},
+        {"key": "quarterly10", "group": "c) 보유 기간", "label": "석 달(63거래일)마다 상위 10종목으로 통째 교체", "book": {"decide": False, "rotate": True, "trail": 1.0},
+         "top": 10, "every": 63},
+        {"key": "trend", "group": "d) 그 밖", "label": f"지수 추세 추종(지수가 {TREND_MA}일선 위면 지수, 아래면 현금)", "derive": ("trend",)},
+        {"key": "top10_idx50", "group": "d) 그 밖", "label": "지수 50% + 단순 방식 10종목 50%", "derive": ("blend", "simple_top10", 0.5)},
+    ]
+    return methods
+
+
+def _index_points(index_rows: list[dict[str, Any]], start: str, end: str, capital: float) -> list[dict[str, Any]]:
+    """start 직전 종가에 지수를 사서 end까지 들고 있을 때(비용 반영: 살 때 절반)."""
+    rows = [row for row in index_rows if row["date"] <= end]
+    before = [row for row in rows if row["date"] < start]
+    if not before:
+        return []
+    base = before[-1]["close"] * (1 + COST / 2)
+    return [{"date": row["date"], "value": round(capital * row["close"] / base, 2)} for row in rows if row["date"] >= start]
+
+
+def _trend_points(index_rows: list[dict[str, Any]], start: str, end: str, capital: float, ma: int = TREND_MA) -> list[dict[str, Any]]:
+    """전날 종가가 전날까지 ma일 평균 위면 그날은 지수 보유(종가→종가 수익), 아니면 현금. 들어가고 나올 때 비용 절반씩."""
+    rows = [row for row in index_rows if row["date"] <= end and row.get("close")]
+    value, holding, points = capital, False, []
+    for position, row in enumerate(rows):
+        if row["date"] < start or position < ma + 1:
+            continue
+        previous = rows[position - 1]["close"]
+        average = sum(item["close"] for item in rows[position - ma:position]) / ma
+        want = previous > average
+        if want != holding:
+            value *= 1 - COST / 2
+            holding = want
+        if holding:
+            value *= row["close"] / previous
+        points.append({"date": row["date"], "value": round(value, 2)})
+    return points
+
+
+def _blend_series(a: list[dict[str, Any]], b: list[dict[str, Any]], share_b: float) -> list[dict[str, Any]]:
+    other = {point["date"]: point["value"] for point in b}
+    return [{"date": point["date"], "value": round((1 - share_b) * point["value"] + share_b * other[point["date"]], 2)}
+            for point in a if point["date"] in other]
+
+
+def _strategy_points(methods: list[dict[str, Any]], series: dict[str, list[dict[str, Any]]], index_rows: list[dict[str, Any]],
+                     snaps: dict[int, list[dict[str, Any]]], start: str, end: str, market: str) -> tuple[dict[str, list[dict[str, Any]]], dict[str, int]]:
+    """start~end(추천 날짜 기준) 한 번 운용: 방식별 하루하루 평가액과 매매 수."""
+    capital = CAPITAL[market]
+    rows = [row for row in index_rows if row["date"] <= end]
+    points, trades = {}, {}
+    for method in methods:
+        if "book" not in method:
+            continue
+        chunk = [snapshot for snapshot in snaps[method.get("top", TOP)] if start <= snapshot["date"] <= end]
+        if method.get("every"):
+            chunk = chunk[::method["every"]]
+        book, _, _ = run_book(series, rows, chunk, market, **method["book"])
+        if book is None or not book.series:
+            return {}, {}
+        points[method["key"]] = [{"date": point["date"], "value": point["value"]} for point in book.series]
+        trades[method["key"]] = len(book.trades)
+    for method in methods:  # 다른 결과로 만드는 것은 나중에(섞기는 앞의 장부가 있어야 함)
+        kind = method.get("derive")
+        if not kind:
+            continue
+        if kind[0] == "index":
+            points[method["key"]] = _index_points(index_rows, start, end, capital)
+        elif kind[0] == "trend":
+            points[method["key"]] = _trend_points(index_rows, start, end, capital)
+        else:
+            _, source, share = kind
+            index_points = points.get("index") or _index_points(index_rows, start, end, capital)
+            points[method["key"]] = _blend_series(points[source], index_points, share)
+    return points, trades
+
+
+def strategy_study(series: dict[str, list[dict[str, Any]]], names: dict[str, str], index_rows: list[dict[str, Any]], market: str,
+                   progress=lambda text: None, window: int = WINDOW_DAYS, step: int = WINDOW_STEP) -> dict[str, Any]:
+    """후보마다 ① 5년 한 번(구간별, 지금 운용과 비교) ② 매달 출발한 1년 운용(같은 출발일의 지금 운용과 비교)."""
+    progress("날마다 근거 점수 매기는 중")
+    scores = daily_scores(series)
+    methods = strategy_methods(frozenset(TESTED_RULES) & live_rules(market))
+    snaps = {top: snapshots_from_scores(scores, names, top) for top in sorted({method.get("top", TOP) for method in methods})}
+    base_snaps = snaps[TOP]
+    if len(base_snaps) < 40:
+        return {"error": "검증할 기간이 너무 짧습니다."}
+    capital = CAPITAL[market]
+    progress("5년 한 번 운용 계산 중")
+    full_points, full_trades = _strategy_points(methods, series, index_rows, snaps, base_snaps[0]["date"], base_snaps[-1]["date"], market)
+    full = {key: series_stats(points, capital) for key, points in full_points.items()}
+    rows = []
+    for method in methods:
+        result = full.get(method["key"]) or {}
+        text = "기준" if method["key"] == "decision" else verdict(result, full.get("decision") or {}).replace(" → 빼기 검토", "") \
+            .replace("도움", "지금보다 나음").replace("해로움", "지금보다 나쁨")
+        rows.append({"key": method["key"], "group": method["group"], "label": method["label"], **result,
+                     "trades": full_trades.get(method["key"]), "verdict": text})
+    starts = list(range(0, len(base_snaps) - window + 1, step))
+    results: dict[str, list[dict[str, float]]] = {method["key"]: [] for method in methods}
+    closes = {row["date"]: row["close"] for row in index_rows}
+    index_returns, windows = [], []
+    for count, start in enumerate(starts):
+        if count % 5 == 0:
+            progress(f"출발일 바꿔 보는 중({count}/{len(starts)})")
+        chunk = base_snaps[start:start + window]
+        first, end = chunk[0]["date"], chunk[-1]["date"]
+        points, _ = _strategy_points(methods, series, index_rows, snaps, first, end, market)
+        if not points or any(not points.get(method["key"]) for method in methods):
+            continue
+        for key, values in points.items():
+            results[key].append(_window_result(values, capital))
+        before = [day for day in closes if day < first]
+        index_returns.append(closes[end] / closes[max(before)] - 1 if before else None)
+        windows.append({"start": first, "end": end})
+    labels = {method["key"]: method["label"] for method in methods}
+    summary = _summarize_windows(results, index_returns, windows, "decision", labels, [method["key"] for method in methods], window, step)
+    groups = {method["key"]: method["group"] for method in methods}
+    for row in summary.get("rows", []):
+        row["group"] = groups[row["key"]]
+    return {"rows": rows, "windows": summary, "days": len(base_snaps), "universe": len(series),
+            "first_day": base_snaps[0]["date"], "last_day": base_snaps[-1]["date"], "trend_ma": TREND_MA}
 
 
 def weak_study(series: dict[str, list[dict[str, Any]]], index_rows: list[dict[str, Any]], snapshots: list[dict[str, Any]],
@@ -504,6 +670,56 @@ async def get_validation(market: str) -> dict[str, Any] | None:
     return await get_json(_key(market))
 
 
+async def _load_inputs(api: Any, market: str, key: str, state: dict[str, Any]) -> tuple[dict[str, list[dict[str, Any]]], dict[str, str], list[dict[str, Any]], str]:
+    """검증 표본(시뮬레이션과 같은 60종목)의 약 5년 일봉과 지수 일봉."""
+    universe = await build_universe(api, market)
+    names = {row["symbol"]: row["name"] for row in universe}
+    semaphore = asyncio.Semaphore(CANDLE_CONCURRENCY)
+
+    async def load(symbol: str) -> tuple[str, list[dict[str, Any]]]:
+        async with semaphore:
+            try:
+                return symbol, await _long_candles(api, symbol)
+            except Exception:
+                logger.exception("validation candles failed: %s", symbol)
+                return symbol, []
+
+    await set_json(key, {**state, "progress": "과거 주가를 모으는 중"}, RESULT_TTL)
+    series = {symbol: rows for symbol, rows in await asyncio.gather(*(load(row["symbol"]) for row in universe)) if len(rows) > MIN_HISTORY}
+    index_symbol, index_name = MARKET_GAUGES[market.upper()][0]
+    return series, names, await _long_candles(api, index_symbol), index_name
+
+
+def _strategy_key(market: str) -> str:
+    return f"val:strategy:v1:{market}:{datetime.now(KST).date().isoformat()}"
+
+
+async def get_strategy_study(market: str) -> dict[str, Any] | None:
+    return await get_json(_strategy_key(market))
+
+
+async def run_strategy_study(api: Any, market: str) -> None:
+    """미장 전략 후보 비교(백그라운드, 몇십 분). 결과는 하루 동안 남김. 운용 중인 포트폴리오는 바꾸지 않습니다."""
+    key = _strategy_key(market)
+    state = {"status": "running", "progress": "종목 표본을 고르는 중", "market": market.upper(),
+             "started_at": datetime.now(KST).strftime("%Y-%m-%d %H:%M")}
+    await set_json(key, state, RESULT_TTL)
+    try:
+        series, names, index_rows, index_name = await _load_inputs(api, market, key, state)
+        loop = asyncio.get_running_loop()
+
+        def progress(text: str) -> None:
+            asyncio.run_coroutine_threadsafe(set_json(key, {**state, "progress": text}, RESULT_TTL), loop)
+
+        result = await asyncio.to_thread(strategy_study, series, names, index_rows, market.upper(), progress)
+        await set_json(key, {**state, **result, "status": "error" if result.get("error") else "done", "index_name": index_name,
+                             "progress": result.get("error") or "완료", "finished_at": datetime.now(KST).strftime("%Y-%m-%d %H:%M")},
+                       RESULT_TTL)
+    except Exception as error:
+        logger.exception("strategy study failed: %s", market)
+        await set_json(key, {**state, "status": "error", "progress": f"실패: {type(error).__name__}"}, 10 * 60)
+
+
 async def run_validation(api: Any, market: str) -> None:
     """백그라운드 작업(몇 분). 진행 상황과 결과를 Redis에 남깁니다(하루 한 번 계산)."""
     key = _key(market)
@@ -511,22 +727,7 @@ async def run_validation(api: Any, market: str) -> None:
              "started_at": datetime.now(KST).strftime("%Y-%m-%d %H:%M")}
     await set_json(key, state, RESULT_TTL)
     try:
-        universe = await build_universe(api, market)
-        names = {row["symbol"]: row["name"] for row in universe}
-        semaphore = asyncio.Semaphore(CANDLE_CONCURRENCY)
-
-        async def load(symbol: str) -> tuple[str, list[dict[str, Any]]]:
-            async with semaphore:
-                try:
-                    return symbol, await _long_candles(api, symbol)
-                except Exception:
-                    logger.exception("validation candles failed: %s", symbol)
-                    return symbol, []
-
-        await set_json(key, {**state, "progress": "과거 주가를 모으는 중"}, RESULT_TTL)
-        series = {symbol: rows for symbol, rows in await asyncio.gather(*(load(row["symbol"]) for row in universe)) if len(rows) > MIN_HISTORY}
-        index_symbol, index_name = MARKET_GAUGES[market.upper()][0]
-        index_rows = await _long_candles(api, index_symbol)
+        series, names, index_rows, index_name = await _load_inputs(api, market, key, state)
         try:
             inverse_rows = await _long_candles(api, INVERSE_ETF[market.upper()][0])
         except Exception:

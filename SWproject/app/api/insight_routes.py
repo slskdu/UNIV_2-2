@@ -658,6 +658,60 @@ async def validation_start(request: Request, market: Literal["kr", "us"] = Query
     return {"status": "running", "progress": "시작했습니다"}
 
 
+_research_tasks: dict[str, asyncio.Task] = {}
+
+
+async def _start_job(request: Request, task_key: str, existing: dict | None, start) -> dict:
+    """백그라운드 분석 시작(같은 날 이미 있으면 그 결과). 화면에서 보낸 요청만, 남용 제한은 시뮬레이션과 같음."""
+    if existing and existing.get("status") in {"running", "done"}:
+        return existing
+    if task_key in _research_tasks:
+        return {"status": "running", "progress": "계산 중"}
+    await enforce(request, "simulation")
+    task = asyncio.create_task(start())
+    _research_tasks[task_key] = task
+    task.add_done_callback(lambda _: _research_tasks.pop(task_key, None))
+    return {"status": "running", "progress": "시작했습니다"}
+
+
+@router.get("/validation/strategies")
+async def strategy_status(market: Literal["kr", "us"] = Query("us")):
+    """전략 후보 비교(지수 섞기·종목 수·보유 기간·지수 추세) 결과 또는 진행 상황."""
+    from ..validation import get_strategy_study
+
+    return await get_strategy_study(market) or {"status": "none"}
+
+
+@router.post("/validation/strategies")
+async def strategy_start(request: Request, market: Literal["kr", "us"] = Query("us"), x_toss_order: str = Header("")):
+    """전략 후보 비교를 시작합니다(몇십 분, 백그라운드). 운용 중인 포트폴리오에는 적용하지 않습니다."""
+    from ..validation import get_strategy_study, run_strategy_study
+
+    if x_toss_order != "1":
+        raise HTTPException(status_code=403, detail="이 화면에서 보낸 요청만 받습니다.")
+    return await _start_job(request, f"strategy:{market}", await get_strategy_study(market),
+                            lambda: run_strategy_study(_api(request), market))
+
+
+@router.get("/research/{kind}")
+async def research_status(kind: Literal["recs", "factors"], market: Literal["kr", "us"] = Query("kr")):
+    """recs = 실제 추천 검증, factors = 근거별 성적표. 오늘 계산한 결과 또는 진행 상황."""
+    from ..research import get_research
+
+    return await get_research(kind, market) or {"status": "none"}
+
+
+@router.post("/research/{kind}")
+async def research_start(request: Request, kind: Literal["recs", "factors"], market: Literal["kr", "us"] = Query("kr"),
+                         x_toss_order: str = Header("")):
+    from ..research import get_research, run_research
+
+    if x_toss_order != "1":
+        raise HTTPException(status_code=403, detail="이 화면에서 보낸 요청만 받습니다.")
+    return await _start_job(request, f"{kind}:{market}", await get_research(kind, market),
+                            lambda: run_research(_api(request), kind, market))
+
+
 @router.get("/recommendations/track")
 async def recommendation_track(request: Request, market: Literal["kr", "us"] = Query("kr")):
     """AI분석 탭이 남긴 실제 추천·위험 종목의 그 뒤 성과(30분 캐시)."""

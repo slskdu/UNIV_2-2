@@ -45,9 +45,21 @@
                     <div class="order-form"><select id="sc-market" aria-label="시장"><option value="kr">국장</option><option value="us">미장</option></select><select id="sc-horizon" aria-label="기간"><option value="5">판단 뒤 5거래일</option><option value="1">1거래일</option><option value="20">20거래일</option></select><button type="button" data-virtual-action="scorecard">성적표 보기</button></div>
                     <div id="sc-result"></div></div>
                 <div class="briefing-card" style="margin-top:12px"><h4>④ 판단 모듈 검증 (walk-forward)</h4>
-                    <p class="analysis-meta" style="text-align:left;margin:0 0 8px">자동 운용 규칙을 과거 약 1년에 그대로 돌려, 규칙을 하나씩 껐을 때와 비교합니다. 기간을 앞·뒤 절반으로 나눠 <strong>두 기간 모두</strong> 도움이 된 규칙만 "도움"으로 봅니다. 기준값은 앞 절반에서 고르고 뒤 절반에서 확인합니다. 몇 분 걸리고 하루 한 번 계산합니다.</p>
+                    <p class="analysis-meta" style="text-align:left;margin:0 0 8px">자동 운용 규칙을 과거 약 5년(2022년 하락장 포함)에 그대로 돌려, 규칙을 하나씩 껐을 때·다른 방식과 비교합니다. 약 1년씩 5구간으로 나눠 <strong>여러 구간에서 같은 방향</strong>으로 도움이 된 규칙만 "도움"으로 보고, 매달 출발한 1년 운용 약 50번으로 운의 영향을 줄입니다. 30분 넘게 걸리고 하루 한 번 계산합니다.</p>
                     <div class="order-form"><select id="val-market" aria-label="시장"><option value="kr">국장</option><option value="us">미장</option></select><button type="button" data-virtual-action="validate">검증 실행 / 결과 보기</button></div>
                     <div id="val-result"></div></div>
+                <div class="briefing-card" style="margin-top:12px"><h4>⑤ 실제 AI 추천 검증</h4>
+                    <p class="analysis-meta" style="text-align:left;margin:0 0 8px">하루 한 번 남긴 실제 추천(통합·AI·테마·위험)을, 추천이 나온 뒤 처음 열린 장의 직전 종가에 샀다고 보고 1·5·20거래일 뒤 수익률을 지수·표본(60종목 평균)과 비교합니다. ④ 검증에서 추천 대신 쓴 '기술 지표 상위 5'의 같은 날 성적도 나란히 둡니다.</p>
+                    <div class="order-form"><select id="rs-market" aria-label="시장"><option value="kr">국장</option><option value="us">미장</option></select><button type="button" data-virtual-action="research" data-kind="recs" data-target="rs">계산 / 결과 보기</button></div>
+                    <div id="rs-result"></div></div>
+                <div class="briefing-card" style="margin-top:12px"><h4>⑥ 근거별 성적표</h4>
+                    <p class="analysis-meta" style="text-align:left;margin:0 0 8px">장 마감 뒤 매일 남기는 판단 재료(근거 10가지 신호·근거 점수·수급·기사)마다, 그 신호가 +였던 종목과 −였던 종목이 그 뒤 1·5·20거래일 동안 지수보다 나았는지 봅니다. 가중치는 바꾸지 않고 계산만 합니다(기록이 쌓이면 다시 누르세요).</p>
+                    <div class="order-form"><select id="fs-market" aria-label="시장"><option value="kr">국장</option><option value="us">미장</option></select><button type="button" data-virtual-action="research" data-kind="factors" data-target="fs">계산 / 결과 보기</button></div>
+                    <div id="fs-result"></div></div>
+                <div class="briefing-card" style="margin-top:12px"><h4>⑦ 전략 후보 비교 (미장 다시 보기)</h4>
+                    <p class="analysis-meta" style="text-align:left;margin:0 0 8px">④와 같은 틀(5년 + 매달 출발 1년 운용, 같은 출발일 비교)로 지수 섞기·종목 수 늘리기·보유 기간 늘리기·지수 추세 추종을 지금 운용(판단 모듈)과 비교합니다. 비교만 하고 운용 중인 포트폴리오에는 적용하지 않습니다. 30분 넘게 걸립니다.</p>
+                    <div class="order-form"><select id="st-market" aria-label="시장"><option value="us">미장</option><option value="kr">국장</option></select><button type="button" data-virtual-action="strategies">비교 실행 / 결과 보기</button></div>
+                    <div id="st-result"></div></div>
             </div>
         </section>
         <section class="panel" id="account-panel" data-view="account" hidden style="margin-bottom: 18px;">

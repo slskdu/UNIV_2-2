@@ -42,7 +42,8 @@ logger = logging.getLogger(__name__)
 MAX_PORTFOLIOS = 50
 NAME_MAX = 40
 MAX_PICKS = 5  # 통합 추천이 없던 예전 결과에서 쓰는 기본 수
-MANAGED_LOOKBACK_DAYS = 150  # 12-01: 120→150(약세장 '60일선 하락' 기준은 지수 80거래일 필요).  자동 운용: 지수 60거래일 평균선(시장 약세)을 보려면 만든 날보다 이만큼 앞부터 일봉이 필요
+# 자동 운용: 시장 약세(지수 평균선)를 보려면 만든 날보다 이만큼 앞부터 일봉이 필요(12-01: 120→150, '60일선 하락' 기준은 지수 80거래일 필요)
+MANAGED_LOOKBACK_DAYS = 150
 MAX_COUNT = 40  # 종목 수를 직접 정할 때(API)의 안전 상한. 화면은 추천이 고른 수를 그대로 씁니다.
 PRICE_TTL = 5 * 60  # 장중에는 일봉의 오늘 봉이 현재가로 바뀌므로 5분마다 새로 받습니다
 
@@ -616,6 +617,83 @@ def evaluate(portfolio: dict[str, Any], prices: dict[str, list[dict[str, Any]]],
         "as_of": days[-1], "signal_counts": signal_counts,
         "sold_count": sum(1 for holding in owned if holding["status"] == "sold"),
     }
+
+
+# --- 세 방식 비교 요약(12-03, 성과 발표용) ------------------------------------------------------
+METHOD_LABELS = {"decision": "판단 모듈(60일선 약세장)", "simple": "단순 방식", "shadow": "판단 모듈(하락 추세 약세장)", "index": "지수 그대로 보유"}
+
+
+def _closed_before(market: str, day: str, since: str) -> bool:
+    """그 장 날짜(day)의 종가가 나눈 때(since, 한국 시간) 전에 나왔는지. 국장은 그날 15:40, 미장은 다음 날 아침에 마감."""
+    return session_close(market, day).strftime("%Y-%m-%d %H:%M") <= since
+
+
+def _since_stats(item: dict[str, Any], since: str, base_value: float) -> dict[str, Any]:
+    """나눈 때(since 'YYYY-MM-DD HH:MM', 그때 평가액 base_value)부터 지금까지: 수익률·최대 낙폭·매매 수·현금 비중."""
+    points = [point for point in item.get("series") or [] if not _closed_before(item["market"], point["date"], since)]
+    values = [base_value] + [point["value"] for point in points] + ([item["value"]] if item.get("value") is not None else [])
+    peak, worst = base_value, 0.0
+    for value in values:
+        peak = max(peak, value)
+        worst = min(worst, value / peak - 1 if peak else 0.0)
+    trades = [trade for trade in item.get("trades") or [] if (trade.get("time") or trade.get("date") or "")[:16] >= since]
+    value = item.get("value")
+    return {"since": since, "return": round(value / base_value - 1, 4) if value is not None and base_value else None,
+            "max_drawdown": round(worst, 4), "trades": len(trades),
+            "cash_ratio": round((item.get("cash_left") or 0) / value, 3) if value else None,
+            "value": value, "base_value": base_value}
+
+
+def _index_since(item: dict[str, Any], since: str) -> float | None:
+    """나눈 날 직전 종가 기준 지수 수익률(포트폴리오 평가 series의 index_value)."""
+    points = [point for point in item.get("series") or [] if point.get("index_value")]
+    before = [point for point in points if _closed_before(item["market"], point["date"], since)]
+    if not before or not points:
+        return None
+    return round(points[-1]["index_value"] / before[-1]["index_value"] - 1, 4)
+
+
+def method_summary(items: list[dict[str, Any]]) -> dict[str, Any]:
+    """판단 모듈(원본)마다 짝인 단순 방식(A/B)·하락 추세 그림자·지수를 나눈 때부터 한 줄씩 비교합니다.
+    단순 방식·지수는 A/B를 나눈 때부터, 그림자는 그림자를 나눈 때부터(그 비교용으로 원본도 같은 때부터 한 줄 더).
+    시장별 합계(포트폴리오 평가액 합)도 붙입니다. 장부 값은 읽기만 합니다."""
+    by_id = {item["id"]: item for item in items}
+    role = lambda item: ((item.get("managed") or {}).get("ab") or {}).get("role")  # noqa: E731
+    groups = []
+    for item in items:
+        ab = (item.get("managed") or {}).get("ab") or {}
+        if role(item) != "decision" or ab.get("pair") not in by_id:
+            continue
+        twin = by_id[ab["pair"]]
+        shadow = next((other for other in items if role(other) == "weak_shadow" and other["managed"]["ab"].get("pair") == item["id"]), None)
+        since = ab["date"]
+        index_return = _index_since(item, since)
+        rows = [{"key": "decision", **_since_stats(item, since, ab["value"])},
+                {"key": "simple", **_since_stats(twin, since, twin["managed"]["ab"]["value"])},
+                {"key": "index", "since": since, "return": index_return}]
+        if shadow:
+            shadow_ab = shadow["managed"]["ab"]
+            rows += [{"key": "decision", "shadow_pair": True, **_since_stats(item, shadow_ab["date"], shadow_ab["value"])},
+                     {"key": "shadow", "shadow_pair": True, **_since_stats(shadow, shadow_ab["date"], shadow_ab["value"])},
+                     {"key": "index", "shadow_pair": True, "since": shadow_ab["date"], "return": _index_since(item, shadow_ab["date"])}]
+        for row in rows:
+            row["label"] = METHOD_LABELS[row["key"]]
+            pair_index = next((other["return"] for other in rows if other["key"] == "index" and other.get("shadow_pair") == row.get("shadow_pair")), None)
+            row["excess"] = (round(row["return"] - pair_index, 4) if row.get("return") is not None and pair_index is not None and row["key"] != "index" else None)
+        groups.append({"market": item["market"], "source": item.get("source"), "name": item.get("name"), "rows": rows})
+    totals = []
+    for market in sorted({group["market"] for group in groups}):
+        market_groups = [group for group in groups if group["market"] == market]
+        for key in ("decision", "simple", "shadow"):
+            for shadow_pair in (False, True):
+                picked = [row for group in market_groups for row in group["rows"] if row["key"] == key and bool(row.get("shadow_pair")) == shadow_pair]
+                if not picked or len(picked) != len(market_groups) or any(row.get("value") is None for row in picked):
+                    continue
+                value, base = sum(row["value"] for row in picked), sum(row["base_value"] for row in picked)
+                totals.append({"market": market, "key": key, "label": METHOD_LABELS[key], "shadow_pair": shadow_pair, "since": picked[0]["since"],
+                               "return": round(value / base - 1, 4) if base else None, "trades": sum(row["trades"] for row in picked),
+                               "cash_ratio": round(sum(row["cash_ratio"] * row["value"] for row in picked) / value, 3) if value else None})
+    return {"groups": groups, "totals": totals}
 
 
 def ledger_key(username: str, portfolio_id: str) -> str:
