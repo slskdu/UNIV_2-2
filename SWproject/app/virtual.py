@@ -186,14 +186,15 @@ async def list_portfolios(username: str) -> list[dict[str, Any]]:
     return await get_json(_key(username)) or []
 
 
-async def latest_recommendations(market: str) -> dict[str, Any] | None:
-    """AI분석 추천(30분 캐시). 캐시가 지났으면 오늘 남긴 추천 기록(app/simulation.record_recommendations)으로 대신합니다."""
+async def latest_recommendations(market: str, any_day: bool = False) -> dict[str, Any] | None:
+    """AI분석 추천(30분 캐시). 캐시가 지났으면 오늘 남긴 추천 기록(app/simulation.record_recommendations)으로 대신합니다.
+    any_day=True면 오늘 기록이 없을 때 가장 최근 기록을 씁니다(그림자 포트폴리오를 장 시작 전에 만들 때)."""
     cached = await get_json(f"insight:recommendations:v4:{market.lower()}")
     if cached:
         return cached
     history = await get_json(f"rec:history:v1:{market.lower()}") or []
     today = datetime.now(KST).strftime("%Y-%m-%d")
-    snapshot = next((item for item in reversed(history) if item["date"] == today), None)
+    snapshot = next((item for item in reversed(history) if item["date"] == today or any_day), None)
     if not snapshot:
         return None
     def stock(item: dict[str, Any]) -> dict[str, Any]:
@@ -201,6 +202,7 @@ async def latest_recommendations(market: str) -> dict[str, Any] | None:
     return {
         "generated_at": snapshot.get("generated_at"),
         "ai_picks": [stock(item) for item in snapshot["items"] if item["kind"] == "ai_pick"],
+        "combined_picks": [stock(item) for item in snapshot["items"] if item["kind"] == "combined"],
         "themes": [{"kind": "trend", "stocks": [stock(item) for item in snapshot["items"] if item["kind"] == "pick"]}],
     }
 
@@ -476,6 +478,123 @@ async def create_weak_shadows(username: str, rule: str = WEAK_SHADOW_RULE, suffi
     return shadows
 
 
+BLEND_SHADOW_SHARE, BLEND_SHADOW_COUNT = 0.5, 10
+
+
+async def create_index_blend_shadows(username: str, market: str = "US", share: float = BLEND_SHADOW_SHARE, count: int = BLEND_SHADOW_COUNT,
+                                     recommendations: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """지수 섞기 그림자(12-03, 사용자 선택: 미장 'S&P 50% + 단순 10종목'): 판단 모듈 원본마다 지금 평가액과 같은 돈으로
+    지수(SPY)를 share만큼 계속 보유(팔지 않음)하고, 나머지는 최신 추천 최대 count종목을 같은 금액씩 사서 단순 방식으로 운용.
+    처음 매수는 장이 열리면 그때 가격으로(장부는 서버가 만듦). managed["ab"]에 나눈 때·평가액·짝(원본)과 원본·단순 방식 쌍둥이의
+    그때 평가액(peers)을 남겨, 같은 때부터 비교합니다. 운용 중인 다른 포트폴리오는 바꾸지 않습니다."""
+    index_symbol, index_name = MARKET_GAUGES[market.upper()][0]
+    recommendations = recommendations or await latest_recommendations(market)
+    if not recommendations:
+        raise ValueError("따라 살 추천이 없습니다. 오늘 추천 기록이 생긴 뒤 다시 하세요.")
+    items = await list_portfolios(username)
+    now = datetime.now(KST)
+    by_id = {item["id"]: item for item in items}
+    done = {((item.get("managed") or {}).get("ab") or {}).get("pair") for item in items
+            if ((item.get("managed") or {}).get("ab") or {}).get("role") == "index_blend"}
+    created = []
+    for item in items:
+        ab = (item.get("managed") or {}).get("ab") or {}
+        if item["market"] != market.upper() or ab.get("role") != "decision" or item["id"] in done:
+            continue
+        ledger = await get_json(ledger_key(username, item["id"]))
+        if not ledger or ledger.get("run_id") != item["managed"].get("run_id"):
+            continue
+        value = round(ledger_value(ledger), 2)
+        peers = {item["id"]: value}
+        twin = by_id.get(ab.get("pair"))
+        if twin:
+            twin_ledger = await get_json(ledger_key(username, twin["id"]))
+            if twin_ledger:
+                peers[twin["id"]] = round(ledger_value(twin_ledger), 2)
+        stocks = [stock for stock in pick_recommendations(recommendations, item["source"], limit=count * 2) if stock["symbol"] != index_symbol][:count]
+        if not stocks:
+            continue
+        picks = [{"symbol": index_symbol, "name": index_name, "weight": share, "fixed": True}] + [
+            {"symbol": stock["symbol"], "name": stock["name"], "theme": stock.get("theme", ""), "weight": round((1 - share) / len(stocks), 6)}
+            for stock in stocks]
+        capital_krw = round(item.get("capital_krw", 0) * value / item["capital"]) if item.get("capital") else None
+        shadow = {
+            "id": uuid.uuid4().hex[:12], "market": item["market"], "currency": item["currency"], "source": item["source"],
+            "name": clean_name(f"{item.get('name') or default_name(item['market'], item['source'], date.fromisoformat(item['created_date']))}"
+                               f" · S&P {round(share * 100)}%+단순 {count}종목"),
+            "created_at": now.strftime("%Y-%m-%d %H:%M"), "created_date": now.date().isoformat(), "end_date": item["end_date"],
+            "capital_krw": capital_krw, "capital": value, "fx_at_create": item.get("fx_at_create"),
+            "recommended_at": recommendations.get("generated_at"), "picks": picks, "group": None,
+            "rules": {"sizing": "equal", "filtered": False, "auto_sell": True, "trail": TRAIL_DROP, "weak_market": False, "invest_fraction": 1.0},
+            "excluded": [], "requested_count": count, "open_ended": True,
+            "managed": {"rotate": False, "strategy": "simple", "index_share": share, "since": now.date().isoformat(), "run_id": uuid.uuid4().hex[:12],
+                        "ab": {"date": now.strftime("%Y-%m-%d %H:%M"), "value": value, "pair": item["id"], "role": "index_blend", "peers": peers}},
+        }
+        created.append(shadow)
+    if not created:
+        return []
+    if len(items) + len(created) > MAX_PORTFOLIOS:
+        raise ValueError(f"가상 포트폴리오는 {MAX_PORTFOLIOS}개까지입니다.")
+    await redis.set(_key(username), json.dumps(items + created, ensure_ascii=False))
+    return created
+
+
+ROTATION_EVERY, ROTATION_COUNT = 63, 10
+
+
+async def create_rotation_shadows(username: str, market: str = "KR", every: int = ROTATION_EVERY, count: int = ROTATION_COUNT,
+                                  recommendations: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """정기 통째 교체 그림자(12-03, 사용자 선택: 국장 '석 달마다 상위 10종목 통째 교체'): 판단 모듈 원본마다 지금 평가액과 같은 돈으로
+    최신 추천 최대 count종목을 같은 금액씩 사서, 고점 대비로는 팔지 않고(trail 1.0) every거래일마다 그때 추천 상위 count종목으로
+    통째로 바꿉니다(빠진 종목은 팔고 새 종목을 삼, rotate). 그 사이 새 추천은 보지 않습니다(visible_history). 비상 정지·분할 대응은 같음."""
+    recommendations = recommendations or await latest_recommendations(market, any_day=True)
+    if not recommendations:
+        raise ValueError("따라 살 추천이 없습니다. 오늘 추천 기록이 생긴 뒤 다시 하세요.")
+    items = await list_portfolios(username)
+    now = datetime.now(KST)
+    by_id = {item["id"]: item for item in items}
+    done = {((item.get("managed") or {}).get("ab") or {}).get("pair") for item in items
+            if ((item.get("managed") or {}).get("ab") or {}).get("role") == "rotation"}
+    created = []
+    for item in items:
+        ab = (item.get("managed") or {}).get("ab") or {}
+        if item["market"] != market.upper() or ab.get("role") != "decision" or item["id"] in done:
+            continue
+        ledger = await get_json(ledger_key(username, item["id"]))
+        if not ledger or ledger.get("run_id") != item["managed"].get("run_id"):
+            continue
+        value = round(ledger_value(ledger), 2)
+        peers = {item["id"]: value}
+        twin = by_id.get(ab.get("pair"))
+        if twin and (twin_ledger := await get_json(ledger_key(username, twin["id"]))):
+            peers[twin["id"]] = round(ledger_value(twin_ledger), 2)
+        stocks = pick_recommendations(recommendations, item["source"], limit=count)[:count]
+        if not stocks:
+            continue
+        picks = [{"symbol": stock["symbol"], "name": stock["name"], "theme": stock.get("theme", ""), "weight": round(1 / len(stocks), 6)}
+                 for stock in stocks]
+        capital_krw = round(item.get("capital_krw", 0) * value / item["capital"]) if item.get("capital") else None
+        created.append({
+            "id": uuid.uuid4().hex[:12], "market": item["market"], "currency": item["currency"], "source": item["source"],
+            "name": clean_name(f"{item.get('name') or default_name(item['market'], item['source'], date.fromisoformat(item['created_date']))}"
+                               f" · 석 달마다 {count}종목 교체"),
+            "created_at": now.strftime("%Y-%m-%d %H:%M"), "created_date": now.date().isoformat(), "end_date": item["end_date"],
+            "capital_krw": capital_krw, "capital": value, "fx_at_create": item.get("fx_at_create"),
+            "recommended_at": recommendations.get("generated_at"), "picks": picks, "group": None,
+            "rules": {"sizing": "equal", "filtered": False, "auto_sell": True, "trail": 1.0, "weak_market": False, "invest_fraction": 1.0},
+            "excluded": [], "requested_count": count, "open_ended": True,
+            "managed": {"rotate": True, "strategy": "simple", "trail": 1.0, "rotate_every": every, "since": now.date().isoformat(),
+                        "run_id": uuid.uuid4().hex[:12],
+                        "ab": {"date": now.strftime("%Y-%m-%d %H:%M"), "value": value, "pair": item["id"], "role": "rotation", "peers": peers}},
+        })
+    if not created:
+        return []
+    if len(items) + len(created) > MAX_PORTFOLIOS:
+        raise ValueError(f"가상 포트폴리오는 {MAX_PORTFOLIOS}개까지입니다.")
+    await redis.set(_key(username), json.dumps(items + created, ensure_ascii=False))
+    return created
+
+
 async def create_ab_twins(username: str, suffix: str = " · 단순 방식") -> list[dict[str, Any]]:
     """A/B 비교(11-29): 자동 운용 포트폴리오마다 지금 상태(보유·현금·기록) 그대로 복제한 '단순 방식' 쌍둥이를 만듭니다.
     원본은 판단 모듈, 쌍둥이는 고점 대비 하락으로만 팔기. 둘 다 managed["ab"]에 나눈 날·그때 평가액·짝을 남겨 그 뒤 수익률을 비교합니다.
@@ -620,7 +739,9 @@ def evaluate(portfolio: dict[str, Any], prices: dict[str, list[dict[str, Any]]],
 
 
 # --- 세 방식 비교 요약(12-03, 성과 발표용) ------------------------------------------------------
-METHOD_LABELS = {"decision": "판단 모듈(60일선 약세장)", "simple": "단순 방식", "shadow": "판단 모듈(하락 추세 약세장)", "index": "지수 그대로 보유"}
+METHOD_LABELS = {"decision": "판단 모듈(60일선 약세장)", "simple": "단순 방식", "shadow": "판단 모듈(하락 추세 약세장)",
+                 "blend": f"S&P {round(BLEND_SHADOW_SHARE * 100)}% + 단순 {BLEND_SHADOW_COUNT}종목",
+                 "rotation": f"석 달({ROTATION_EVERY}거래일)마다 {ROTATION_COUNT}종목 통째 교체", "index": "지수 그대로 보유"}
 
 
 def _closed_before(market: str, day: str, since: str) -> bool:
@@ -668,29 +789,40 @@ def method_summary(items: list[dict[str, Any]]) -> dict[str, Any]:
         shadow = next((other for other in items if role(other) == "weak_shadow" and other["managed"]["ab"].get("pair") == item["id"]), None)
         since = ab["date"]
         index_return = _index_since(item, since)
-        rows = [{"key": "decision", **_since_stats(item, since, ab["value"])},
-                {"key": "simple", **_since_stats(twin, since, twin["managed"]["ab"]["value"])},
-                {"key": "index", "since": since, "return": index_return}]
+        rows = [{"key": "decision", "block": "ab", **_since_stats(item, since, ab["value"])},
+                {"key": "simple", "block": "ab", **_since_stats(twin, since, twin["managed"]["ab"]["value"])},
+                {"key": "index", "block": "ab", "since": since, "return": index_return}]
         if shadow:
             shadow_ab = shadow["managed"]["ab"]
-            rows += [{"key": "decision", "shadow_pair": True, **_since_stats(item, shadow_ab["date"], shadow_ab["value"])},
-                     {"key": "shadow", "shadow_pair": True, **_since_stats(shadow, shadow_ab["date"], shadow_ab["value"])},
-                     {"key": "index", "shadow_pair": True, "since": shadow_ab["date"], "return": _index_since(item, shadow_ab["date"])}]
+            rows += [{"key": "decision", "block": "weak", **_since_stats(item, shadow_ab["date"], shadow_ab["value"])},
+                     {"key": "shadow", "block": "weak", **_since_stats(shadow, shadow_ab["date"], shadow_ab["value"])},
+                     {"key": "index", "block": "weak", "since": shadow_ab["date"], "return": _index_since(item, shadow_ab["date"])}]
+        for shadow_role, block in (("index_blend", "blend"), ("rotation", "rotation")):
+            other = next((candidate for candidate in items if role(candidate) == shadow_role and candidate["managed"]["ab"].get("pair") == item["id"]), None)
+            if not other:
+                continue
+            other_ab = other["managed"]["ab"]
+            peers = other_ab.get("peers") or {}
+            rows += [{"key": "decision", "block": block, **_since_stats(item, other_ab["date"], peers.get(item["id"], other_ab["value"]))}]
+            if twin["id"] in peers:
+                rows += [{"key": "simple", "block": block, **_since_stats(twin, other_ab["date"], peers[twin["id"]])}]
+            rows += [{"key": block, "block": block, **_since_stats(other, other_ab["date"], other_ab["value"])},
+                     {"key": "index", "block": block, "since": other_ab["date"], "return": _index_since(item, other_ab["date"])}]
         for row in rows:
             row["label"] = METHOD_LABELS[row["key"]]
-            pair_index = next((other["return"] for other in rows if other["key"] == "index" and other.get("shadow_pair") == row.get("shadow_pair")), None)
+            pair_index = next((other["return"] for other in rows if other["key"] == "index" and other["block"] == row["block"]), None)
             row["excess"] = (round(row["return"] - pair_index, 4) if row.get("return") is not None and pair_index is not None and row["key"] != "index" else None)
         groups.append({"market": item["market"], "source": item.get("source"), "name": item.get("name"), "rows": rows})
     totals = []
     for market in sorted({group["market"] for group in groups}):
         market_groups = [group for group in groups if group["market"] == market]
-        for key in ("decision", "simple", "shadow"):
-            for shadow_pair in (False, True):
-                picked = [row for group in market_groups for row in group["rows"] if row["key"] == key and bool(row.get("shadow_pair")) == shadow_pair]
+        for block in ("ab", "weak", "blend", "rotation"):
+            for key in ("decision", "simple", "shadow", "blend", "rotation"):
+                picked = [row for group in market_groups for row in group["rows"] if row["key"] == key and row["block"] == block]
                 if not picked or len(picked) != len(market_groups) or any(row.get("value") is None for row in picked):
                     continue
                 value, base = sum(row["value"] for row in picked), sum(row["base_value"] for row in picked)
-                totals.append({"market": market, "key": key, "label": METHOD_LABELS[key], "shadow_pair": shadow_pair, "since": picked[0]["since"],
+                totals.append({"market": market, "key": key, "label": METHOD_LABELS[key], "block": block, "since": picked[0]["since"],
                                "return": round(value / base - 1, 4) if base else None, "trades": sum(row["trades"] for row in picked),
                                "cash_ratio": round(sum(row["cash_ratio"] * row["value"] for row in picked) / value, 3) if value else None})
     return {"groups": groups, "totals": totals}
@@ -719,8 +851,38 @@ def managed_strategy(portfolio: dict[str, Any]) -> str:
 
 def managed_params(portfolio: dict[str, Any]) -> tuple[float, bool]:
     """자동 운용의 (고점 대비 매도 기준, 새 추천 교체). 매도 기준은 시장별(MANAGED_TRAIL: 국장 12%·미장 10%)."""
+    managed = portfolio.get("managed") or {}
+    if managed.get("trail") is not None:  # 포트폴리오만의 기준(예: 정기 통째 교체 그림자는 1.0 = 고점 대비로 팔지 않음)
+        return float(managed["trail"]), bool(managed.get("rotate"))
     trail = MANAGED_TRAIL.get(portfolio["market"].upper(), (portfolio.get("rules") or {}).get("trail") or TRAIL_DROP)
-    return trail, bool((portfolio.get("managed") or {}).get("rotate"))
+    return trail, bool(managed.get("rotate"))
+
+
+def _trading_days_after(market: str, start: str, end: str) -> int:
+    """start(날짜) 다음 날부터 end(날짜)까지 장이 열린 날 수."""
+    from .market_calendar import is_trading_day
+
+    first, last = date.fromisoformat(start[:10]), date.fromisoformat(end[:10])
+    return sum(1 for offset in range(1, (last - first).days + 1) if is_trading_day(market, first + timedelta(days=offset)))
+
+
+def rotation_due(portfolio: dict[str, Any], ledger: dict[str, Any], now_text: str) -> bool:
+    """정기 통째 교체(managed.rotate_every 거래일마다)에서 이번에 새 추천을 볼 때인지."""
+    managed = portfolio.get("managed") or {}
+    every = managed.get("rotate_every")
+    if not every:
+        return True
+    since = ledger.get("rotated_at") or (managed.get("ab") or {}).get("date") or f"{managed.get('since')} 00:00"
+    return _trading_days_after(portfolio["market"], since, now_text) >= every
+
+
+def visible_history(portfolio: dict[str, Any], ledger: dict[str, Any], history: list[dict[str, Any]], now_text: str) -> list[dict[str, Any]]:
+    """정기 통째 교체 포트폴리오는 교체할 때가 아니면 지난 교체 때까지의 추천만 봅니다(그 사이 새 추천으로 사고팔지 않게)."""
+    if rotation_due(portfolio, ledger, now_text):
+        return history
+    managed = portfolio.get("managed") or {}
+    since = ledger.get("rotated_at") or (managed.get("ab") or {}).get("date") or f"{managed.get('since')} 00:00"
+    return [snapshot for snapshot in history if (snapshot.get("generated_at") or f"{snapshot['date']} 23:59") <= since]
 
 
 async def replay_managed(fetch, portfolio: dict[str, Any], prices: dict[str, list[dict[str, Any]]], index_symbol: str,

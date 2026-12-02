@@ -187,9 +187,13 @@ class Book:
         themes = {symbol: row["theme"] for symbol, row in snapshot_info(snapshot).items()}
         for pick in self.picks:
             budget = self.capital * pick.get("weight", 1 / len(self.picks))
-            if not self.buy(pick["symbol"], pick["name"], budget, price_of(pick["symbol"]), day, "처음 매수", when, pick.get("weight"),
-                            theme=pick.get("theme") or themes.get(pick["symbol"], "")) and budget > 0:
-                self.pending.append(budget)
+            if not self.buy(pick["symbol"], pick["name"], budget, price_of(pick["symbol"]), day,
+                            "처음 매수(계속 보유)" if pick.get("fixed") else "처음 매수", when, pick.get("weight"),
+                            theme=pick.get("theme") or themes.get(pick["symbol"], "")):
+                if budget > 0:
+                    self.pending.append(budget)
+            elif pick.get("fixed"):
+                self.held[pick["symbol"]]["fixed"] = True  # 계속 보유(지수 섞기 12-03): 매도 판단·교체에서 빼고 팔지 않음
         self.used_snapshot = snapshot_id(snapshot) if snapshot else None
         self.started = True
 
@@ -229,7 +233,7 @@ class Book:
                 else:
                     keep_list = core_candidates(snapshot, self.source) if self.follow_count else snapshot_candidates(snapshot, self.source)[: self.slots]
                 keep = {symbol for symbol, _ in keep_list}
-                for symbol in [symbol for symbol in self.held if symbol not in keep]:
+                for symbol in [symbol for symbol in self.held if symbol not in keep and not self.held[symbol].get("fixed")]:
                     if ctx is not None:
                         if self.held[symbol]["buy_date"] == day:
                             continue  # 산 날에는 교체로 팔지 않음
@@ -304,6 +308,8 @@ class Book:
             item["last_price"] = price
             item["last_price_day"] = day
             item["peak"] = max(item["peak"], price)
+            if item.get("fixed"):
+                continue  # 계속 보유 종목(지수 섞기의 지수 몫)은 팔지 않음
             if ctx is None:
                 hit = item["peak"] >= item["buy_price"] * (1 + self.arm) and price / item["peak"] - 1 <= -self.trail
                 reason = f"고점 대비 −{round(self.trail * 100)}%" if hit else None

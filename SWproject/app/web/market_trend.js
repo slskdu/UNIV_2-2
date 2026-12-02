@@ -1138,21 +1138,25 @@
             const cell = value => `<td class="${pctClass(value)}">${p(value)}</td>`;
             const share = value => value === null || value === undefined ? "-" : `${Math.round(value * 100)}%`;
             const line = (row, first, span) => `<tr>${first ? `<td rowspan="${span}" style="text-align:left">${first}</td>` : ""}<td style="text-align:left">${escapeHtml(row.label)}</td>${cell(row.return)}${row.key === "index" ? "<td>-</td><td>-</td><td>-</td><td>-</td>" : `${cell(row.excess)}<td>${p(row.max_drawdown)}</td><td>${row.trades ?? "-"}</td><td>${share(row.cash_ratio)}</td>`}</tr>`;
-            const block = (rows, title) => rows.map((row, index) => line(row, index === 0 ? title : "", rows.length)).join("");
             const title = group => `${marketName(group.market)} ${escapeHtml(source[group.source] || group.source || "")}`;
-            const abRows = summary.groups.map(group => block(group.rows.filter(row => !row.shadow_pair), title(group))).join("");
-            const shadowGroups = summary.groups.filter(group => group.rows.some(row => row.shadow_pair));
-            const shadowRows = shadowGroups.map(group => block(group.rows.filter(row => row.shadow_pair), title(group))).join("");
-            const totals = (summary.totals || []).map(row => `<tr><td>${marketName(row.market)} 합계</td><td style="text-align:left">${escapeHtml(row.label)}${row.shadow_pair ? " (그림자와 비교)" : ""}</td>${cell(row.return)}<td>${row.trades}</td><td>${share(row.cash_ratio)}</td><td class="code">${escapeHtml(row.since)}~</td></tr>`).join("");
             const head = `<thead><tr><th>포트폴리오</th><th>방식</th><th>수익률</th><th>지수 대비</th><th>최대 낙폭</th><th>매매 수</th><th>현금 비중</th></tr></thead>`;
-            const abSince = summary.groups[0].rows[0].since;
-            const shadowSince = shadowGroups.length ? shadowGroups[0].rows.find(row => row.shadow_pair).since : "";
+            const blocks = [["ab", "① 판단 모듈 vs 단순 방식 vs 지수", "A/B 나눈 때"],
+                ["weak", "② 약세장 기준 그림자 — 둘 다 판단 모듈, 약세장으로 보는 기준만 다름", "그림자 나눈 때"],
+                ["blend", "③ S&P 50% + 단순 10종목 그림자 — 지수 절반은 계속 보유, 나머지는 단순 방식으로 추천 10종목", "그림자 나눈 때"],
+                ["rotation", "④ 석 달마다 10종목 통째 교체 그림자 — 고점 대비로 팔지 않고 63거래일마다 그때 추천 상위 10종목으로 바꿈", "그림자 나눈 때"]];
+            const sections = blocks.map(([block, name, when]) => {
+                const groups = summary.groups.filter(group => group.rows.some(row => row.block === block));
+                if (!groups.length) return "";
+                const since = groups[0].rows.find(row => row.block === block).since;
+                const body = groups.map(group => { const rows = group.rows.filter(row => row.block === block); return rows.map((row, index) => line(row, index === 0 ? title(group) : "", rows.length)).join(""); }).join("");
+                return `<p class="code" style="margin:8px 0 4px">${escapeHtml(name)}: ${escapeHtml(since)}(${when})부터</p>
+                    <div class="table-wrap"><table class="sim-table">${head}<tbody>${body}</tbody></table></div>`;
+            }).join("");
+            const blockName = { ab: "①", weak: "②", blend: "③", rotation: "④" };
+            const totals = (summary.totals || []).map(row => `<tr><td>${marketName(row.market)} 합계</td><td style="text-align:left">${blockName[row.block] || ""} ${escapeHtml(row.label)}</td>${cell(row.return)}<td>${row.trades}</td><td>${share(row.cash_ratio)}</td><td class="code">${escapeHtml(row.since)}~</td></tr>`).join("");
             return `<div class="briefing-card" style="margin-top:10px" id="method-summary"><h4>세 방식 비교 요약 <span class="code">같은 추천으로 함께 운용 · 장부 기준(장중이면 지금 가격) · 지수 대비 = 같은 기간 지수 수익률과의 차이</span></h4>
-                <p class="code" style="margin:4px 0">① 판단 모듈 vs 단순 방식 vs 지수: ${escapeHtml(abSince)}(A/B 나눈 때)부터</p>
-                <div class="table-wrap"><table class="sim-table">${head}<tbody>${abRows}</tbody></table></div>
-                ${shadowRows ? `<p class="code" style="margin:8px 0 4px">② 약세장 기준 그림자: ${escapeHtml(shadowSince)}(그림자 나눈 때)부터 — 둘 다 판단 모듈, 약세장으로 보는 기준만 다름</p>
-                <div class="table-wrap"><table class="sim-table">${head}<tbody>${shadowRows}</tbody></table></div>` : ""}
-                ${totals ? `<p class="code" style="margin:8px 0 4px">시장별 합계(포트폴리오 3개 평가액 합)</p><div class="table-wrap"><table class="sim-table"><thead><tr><th>시장</th><th>방식</th><th>수익률</th><th>매매 수</th><th>현금 비중</th><th>기준</th></tr></thead><tbody>${totals}</tbody></table></div>` : ""}
+                ${sections}
+                ${totals ? `<p class="code" style="margin:8px 0 4px">시장별 합계(포트폴리오 평가액 합)</p><div class="table-wrap"><table class="sim-table"><thead><tr><th>시장</th><th>방식</th><th>수익률</th><th>매매 수</th><th>현금 비중</th><th>기준</th></tr></thead><tbody>${totals}</tbody></table></div>` : ""}
                 <p class="analysis-meta" style="text-align:left;margin-top:6px">최대 낙폭은 나눈 때 평가액부터 하루하루 평가액(장 마감 기준) 중 가장 많이 빠진 폭입니다. 몇 주 이상 지켜봐야 의미가 있습니다.</p></div>`;
         }
         function portfolioSummary(items) {
@@ -1224,7 +1228,9 @@
                 <br>· 팔기: 고점 대비 −${Math.round((portfolio.trail || (rules && rules.trail) || 0.1) * 100)}%(산 뒤 +5% 넘게 오른 뒤, 약세장 −7% · 국장 12%·미장 10%는 1년 검증으로 정함) · 위험 종목 지정 · 하루 한 번 AI 점검의 매도 의견은 장중 언제든, 추천에서 빠지고 20일선 아래로 무너짐(미장만, 국장은 11-30 검증으로 끔) · 테마 흐름 하락 전환 · 이익 실현(+25%·RSI 80)은 마감 무렵에만
                 <br>· 사기: 판 돈으로 다음 확인 때 가장 최근 AI분석 추천(${escapeHtml(sourceLabel)}) 중에서 위험 지정·단기 과열·근거 50점 미만(약세장 60점)·하락 흐름 테마는 빼고 근거 점수·AI 추천·20일선·RSI로 순서를 매겨 삽니다. 약세장(지수 60일선 아래)이면 절반만 사고 나머지는 시장이 회복될 때까지 남겨 둡니다(방금 판 종목은 다음 추천까지 제외)${portfolio.reserve_cash ? ` · 약세장이라 남겨 둔 돈 ${money(portfolio.reserve_cash)}` : ""}${portfolio.intraday ? `${portfolio.ledger_updated_at ? ` · 마지막 확인 ${escapeHtml(portfolio.ledger_updated_at)}` : ""}` : " · 자동 운용을 켜기 전 기간은 일봉으로 계산(시가 매수·종가 매도)"}${portfolio.managed.rotate ? (portfolio.requested_count ? " · 새 추천이 나오면 추천 상위에서 빠진 종목은 시가에 팔고 새 추천으로 교체" : " · 새 추천이 나오면 추천에서 빠진 종목은 시가에 팔고, 그 돈을 새 추천 종목(개수는 AI가 고른 대로)에 똑같이 나눠 삼") : ""} · 판 돈만 다시 투자하고 처음 남긴 현금은 그대로${portfolio.used_snapshot ? ` · 지금 쓰는 추천: ${escapeHtml(portfolio.used_snapshot)}` : ""}${portfolio.waiting_cash ? ` · 살 추천 종목이 없어 기다리는 돈 ${money(portfolio.waiting_cash)}` : ""}</p>` : "";
             const weakLabel = { ma60_falling: "60일선 아래이면서 60일선도 20일 전보다 내려가는 중일 때만" };
-            const shadowLine = portfolio.managed?.weak_rule ? `<p class="code" style="margin:4px 0">그림자 포트폴리오(약세장 기준 비교): 판단 모듈은 원본과 같고, 약세장을 '${escapeHtml(weakLabel[portfolio.managed.weak_rule] || portfolio.managed.weak_rule)}'으로 봅니다(원본은 지수가 60일선 아래이면 약세장). ${portfolio.managed.ab ? `${escapeHtml(portfolio.managed.ab.date)}에 원본과 같은 상태에서 나눔.` : ""}</p>` : "";
+            const blendLine = portfolio.managed?.index_share ? `<p class="code" style="margin:4px 0">그림자 포트폴리오(지수 섞기, 12-03): 처음 돈의 ${Math.round(portfolio.managed.index_share * 100)}%로 S&amp;P 500(SPY)을 사서 계속 들고(팔지 않음), 나머지로 추천 종목 최대 ${portfolio.requested_count || 10}개를 같은 금액씩 사서 단순 방식(고점 대비 하락으로만 팔고 판 돈으로 최신 추천을 삼)으로 운용합니다. ${portfolio.managed.ab ? `${escapeHtml(portfolio.managed.ab.date)}에 원본 판단 모듈과 같은 돈으로 시작.` : ""}</p>` : "";
+            const rotationLine = portfolio.managed?.rotate_every ? `<p class="code" style="margin:4px 0">그림자 포트폴리오(정기 통째 교체, 12-03): 추천 종목 최대 ${portfolio.requested_count || 10}개를 같은 금액씩 사서, 고점 대비 하락으로는 팔지 않고 ${portfolio.managed.rotate_every}거래일(약 석 달)마다 그때 추천 상위 종목으로 통째로 바꿉니다(빠진 종목은 팔고 새 종목을 삼). 그 사이 새 추천은 보지 않습니다. ${portfolio.managed.ab ? `${escapeHtml(portfolio.managed.ab.date)}에 원본 판단 모듈과 같은 돈으로 시작.` : ""}</p>` : "";
+            const shadowLine = rotationLine + blendLine + (portfolio.managed?.weak_rule ? `<p class="code" style="margin:4px 0">그림자 포트폴리오(약세장 기준 비교): 판단 모듈은 원본과 같고, 약세장을 '${escapeHtml(weakLabel[portfolio.managed.weak_rule] || portfolio.managed.weak_rule)}'으로 봅니다(원본은 지수가 60일선 아래이면 약세장). ${portfolio.managed.ab ? `${escapeHtml(portfolio.managed.ab.date)}에 원본과 같은 상태에서 나눔.` : ""}</p>` : "");
             const ruleLine = shadowLine + managedLine + (rules ?`<p class="code" style="margin:4px 0">적용 규칙: 변동성 반비례 비중(한 종목 최대 25%)${rules.filtered ? " · 5거래일 이하 보유라 단기 과열·근거 약한 종목 제외" : ""}${rules.weak_market ? ` · 만든 날 지수가 60일 평균선 아래(약세장)라 ${Math.round((rules.invest_fraction || 0.5) * 100)}%만 투자하고 나머지는 현금` : ""} · ${rules.auto_sell ? "매도 신호(고점 대비 −10%)가 나면 판 것으로 처리" : "매도 신호는 표시만"}${(portfolio.excluded || []).length ? ` · 제외: ${portfolio.excluded.map(item => `${escapeHtml(item.name)}(${escapeHtml(item.reason)})`).join(", ")}` : ""}</p>`
                 : `<p class="code" style="margin:4px 0">예전 방식으로 만든 포트폴리오(처음 종목은 같은 금액${portfolio.managed ? ")" : ", 자동 매도 없음) · 매도 신호는 표시만 합니다"}.</p>`);
             const actionLabel = trade => trade.action === "buy" ? '<span class="chip pos">매수</span>' : '<span class="chip neg">매도</span>';

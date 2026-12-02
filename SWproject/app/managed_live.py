@@ -48,6 +48,8 @@ from .virtual import (
     managed_plan_key,
     managed_strategy,
     managed_weak_rule,
+    rotation_due,
+    visible_history,
     replay_managed,
     session_close,
 )
@@ -143,8 +145,8 @@ def review_positions(entries: list[dict[str, Any]], candles: dict[str, list[dict
     for entry in entries:
         for symbol, item in (entry["ledger"].get("held") or {}).items():
             rows = candles.get(symbol) or []
-            if symbol in seen or not rows:
-                continue
+            if symbol in seen or not rows or item.get("fixed"):
+                continue  # 계속 보유 종목(지수 섞기의 지수 몫)은 AI 점검 대상이 아님
             seen.add(symbol)
             price = rows[-1]["close"]
             tech = metrics([row["close"] for row in rows]) or {}
@@ -203,7 +205,8 @@ async def tick_market(api: TossApiClient, market: str, entries: list[dict[str, A
         return 0
     now_text = now.strftime("%Y-%m-%d %H:%M")
     index_symbol = MARKET_GAUGES[market.upper()][0][0]
-    symbols = list(dict.fromkeys([symbol for entry in entries for symbol in needed_symbols(entry["ledger"], entry["portfolio"], history, now_text)]
+    symbols = list(dict.fromkeys([symbol for entry in entries
+                                  for symbol in needed_symbols(entry["ledger"], entry["portfolio"], visible_history(entry["portfolio"], entry["ledger"], history, now_text), now_text)]
                                  + [order["symbol"] for entry in entries for order in (entry["ledger"].get("plan") or {}).get("orders", [])]
                                  + [index_symbol]))
     candles = await recent_candles(api, symbols, now.date().isoformat())
@@ -244,6 +247,10 @@ async def tick_market(api: TossApiClient, market: str, entries: list[dict[str, A
             entry_ctx = dataclasses.replace(ctx, weak_market=entry_weak)
             entry_plan_ctx = dataclasses.replace(plan_ctx, weak_market=entry_weak)
         before = len(entry["ledger"].get("trades") or [])
+        # 정기 통째 교체 그림자: 교체할 때가 아니면 지난 교체 때까지의 추천만 봄
+        due = rotation_due(portfolio, entry["ledger"], now_text)
+        entry_history = visible_history(portfolio, entry["ledger"], history, now_text)
+        used_before = entry["ledger"].get("used_snapshot")
         # 분할·병합 반영, 믿기 어려운 가격의 종목은 이번 확인에서 빼기
         entry["ledger"], suspicious = check_prices(entry["ledger"], candles, day, market, now_text)
         entry_quotes = {symbol: price for symbol, price in quotes.items() if symbol not in suspicious}
@@ -255,12 +262,15 @@ async def tick_market(api: TossApiClient, market: str, entries: list[dict[str, A
                 logger.info("stale plan dropped: %s %s", portfolio["id"], plan.get("signature"))
                 entry["ledger"] = {**entry["ledger"], "plan": {**plan, "executed": True, "executed_at": now_text, "dropped": True, "orders": []}}
             else:
-                entry["ledger"] = {**entry["ledger"], **execute_plan(entry["ledger"], portfolio, entry_opens, history, day, now_text, COST,
+                entry["ledger"] = {**entry["ledger"], **execute_plan(entry["ledger"], portfolio, entry_opens, entry_history, day, now_text, COST,
                                                                      trail, TRAIL_ARM, rotate, entry_plan_ctx)}
-        state = live_tick(entry["ledger"], portfolio, entry_quotes, history, day, now_text, COST, trail, TRAIL_ARM, rotate, entry_ctx,
+        state = live_tick(entry["ledger"], portfolio, entry_quotes, entry_history, day, now_text, COST, trail, TRAIL_ARM, rotate, entry_ctx,
                           halt_drawdown=HALT_DRAWDOWN)
         entry["ledger"] = {**entry["ledger"], **state, "updated_at": now_text,
                            "context": {"weak_market": entry_weak, "late": ctx.late, "review_count": len(review)}}
+        if (portfolio.get("managed") or {}).get("rotate_every") and entry["ledger"].get("started") and (
+                not entry["ledger"].get("rotated_at") and not used_before or due and entry["ledger"].get("used_snapshot") != used_before):
+            entry["ledger"]["rotated_at"] = now_text  # 처음 매수 또는 이번 교체 시각(다음 교체는 이로부터 rotate_every거래일 뒤)
         entry["changed"] = True
         new_trades += entry["ledger"]["trades"][before:]
     if new_trades:
@@ -317,8 +327,12 @@ async def plan_market(api: TossApiClient, market: str, entries: list[dict[str, A
     for_day = next_session_day(market, now.astimezone(zone), opens_at)
     now_text = now.strftime("%Y-%m-%d %H:%M")
 
-    def latest_id(portfolio: dict[str, Any]) -> str | None:
-        ready = [snapshot for snapshot in usable_snapshots(history, portfolio.get("source", "all"))
+    def seen(entry: dict[str, Any]) -> list[dict[str, Any]]:  # 정기 통째 교체 그림자는 교체할 때가 아니면 지난 교체 때까지의 추천만
+        return visible_history(entry["portfolio"], entry["ledger"], history, now_text)
+
+    def latest_id(entry: dict[str, Any]) -> str | None:
+        portfolio = entry["portfolio"]
+        ready = [snapshot for snapshot in usable_snapshots(seen(entry), portfolio.get("source", "all"))
                  if (snapshot.get("generated_at") or f"{snapshot['date']} 23:59") <= now_text]
         return snapshot_id(ready[-1]) if ready else None
 
@@ -328,14 +342,14 @@ async def plan_market(api: TossApiClient, market: str, entries: list[dict[str, A
             continue  # 처음 매수는 장이 열리면 지금 가격으로
         plan = entry["ledger"].get("plan") or {}
         trail, rotate = managed_params(entry["portfolio"])
-        if (plan and not plan.get("executed") and plan.get("for_day") == for_day and plan.get("based_on") == latest_id(entry["portfolio"])
+        if (plan and not plan.get("executed") and plan.get("for_day") == for_day and plan.get("based_on") == latest_id(entry)
                 and plan.get("signature") == plan_signature(trail, rotate, managed_plan_key(entry["portfolio"]))):
             continue  # 이미 최신 추천·지금 설정으로 만든 예약이 있음(설정이 바뀌었으면 다시 만듦)
         todo.append(entry)
     if not todo:
         return 0
     index_symbol = MARKET_GAUGES[market.upper()][0][0]
-    symbols = list(dict.fromkeys([symbol for entry in todo for symbol in needed_symbols(entry["ledger"], entry["portfolio"], history, now_text)]
+    symbols = list(dict.fromkeys([symbol for entry in todo for symbol in needed_symbols(entry["ledger"], entry["portfolio"], seen(entry), now_text)]
                                  + [index_symbol]))
     candles = await recent_candles(api, symbols, now.date().isoformat())
     closes = {symbol: rows[-1]["close"] for symbol, rows in candles.items() if rows and symbol != index_symbol}
@@ -363,7 +377,7 @@ async def plan_market(api: TossApiClient, market: str, entries: list[dict[str, A
         rule = managed_weak_rule(entry["portfolio"])
         if entry_ctx is not None and rule:
             entry_ctx = dataclasses.replace(ctx, weak_market=bool(market_is_weak(index_closes, rule)))
-        entry["ledger"]["plan"] = plan_orders(entry["ledger"], entry["portfolio"], closes, history, for_day, now_text, COST, trail,
+        entry["ledger"]["plan"] = plan_orders(entry["ledger"], entry["portfolio"], closes, seen(entry), for_day, now_text, COST, trail,
                                               TRAIL_ARM, rotate, entry_ctx, managed_plan_key(entry["portfolio"]))
         entry["changed"] = True
     return len(todo)

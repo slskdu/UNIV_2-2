@@ -2247,12 +2247,21 @@ class Week14ResearchTest(unittest.TestCase):
         self.assertAlmostEqual(simple["excess"], 0.05)
         self.assertAlmostEqual(decision["max_drawdown"], -0.1)  # 100 → 90
         self.assertEqual((decision["trades"], decision["cash_ratio"]), (1, 0.5))  # 나누기 전 매매는 빼고
-        shadow_rows = [row for row in rows if row.get("shadow_pair")]
+        shadow_rows = [row for row in rows if row["block"] == "weak"]
         self.assertEqual([row["key"] for row in shadow_rows], ["decision", "shadow", "index"])
         self.assertAlmostEqual(shadow_rows[1]["return"], 0.02)
         self.assertAlmostEqual(shadow_rows[2]["return"], 0.0)  # 국장 12-01 종가는 그림자를 나누기 전
-        totals = {(row["key"], row["shadow_pair"]): row for row in summary["totals"]}
-        self.assertAlmostEqual(totals[("simple", False)]["return"], 0.1)
+        totals = {(row["key"], row["block"]): row for row in summary["totals"]}
+        self.assertAlmostEqual(totals[("simple", "ab")]["return"], 0.1)
+        # 지수 섞기 그림자: 그림자 나눈 때의 원본·쌍둥이 평가액(peers)부터 함께 비교
+        blend = item("b", "index_blend", "d", "2026-12-01 23:42", 95.0, 99.75, series)
+        blend["managed"]["ab"]["peers"] = {"d": 95.0, "s": 100.0}
+        blend["managed"]["index_share"] = 0.5
+        blend_rows = [row for row in method_summary(items + [blend])["groups"][0]["rows"] if row["block"] == "blend"]
+        self.assertEqual([row["key"] for row in blend_rows], ["decision", "simple", "blend", "index"])
+        self.assertAlmostEqual(blend_rows[1]["return"], 0.1)  # 쌍둥이 110 / 그때 100
+        self.assertAlmostEqual(blend_rows[2]["return"], 0.05)
+        self.assertEqual(blend_rows[2]["label"], "S&P 50% + 단순 10종목")
 
     def test_strategy_study(self):
         import random
@@ -2285,3 +2294,130 @@ class Week14ResearchTest(unittest.TestCase):
         self.assertGreaterEqual(windows["count"], 3)
         self.assertEqual(windows["base"], "decision")
         self.assertTrue(all(row["group"] for row in windows["rows"]))
+
+    def test_fixed_holding_is_never_sold(self):
+        from app.managed import Book
+
+        portfolio = {"source": "all", "capital": 10_000, "requested_count": 2,
+                     "picks": [{"symbol": "SPY", "name": "S&P 500", "weight": 0.5, "fixed": True},
+                               {"symbol": "A", "name": "A", "weight": 0.25}, {"symbol": "B", "name": "B", "weight": 0.25}]}
+        book = Book(portfolio, 0.0, 0.10, 0.05, False)
+        book.start({"SPY": 100.0, "A": 10.0, "B": 10.0}.get, "2026-12-03", None)
+        self.assertTrue(book.held["SPY"]["fixed"])
+        self.assertEqual(book.trades[0]["reason"], "처음 매수(계속 보유)")
+        # 둘 다 +20% 오른 뒤 고점 대비 −30%: 보통 종목은 팔고, 계속 보유 종목은 그대로
+        book.check_exits({"SPY": 120.0, "A": 12.0, "B": 10.0}.get, "2026-12-04")
+        book.check_exits({"SPY": 84.0, "A": 8.4, "B": 10.0}.get, "2026-12-05")
+        self.assertIn("SPY", book.held)
+        self.assertNotIn("A", book.held)
+        self.assertEqual(book.held["SPY"]["last_price"], 84.0)
+
+    def test_create_index_blend_shadows(self):
+        import asyncio
+        import json
+        from unittest import mock
+
+        from app import virtual
+
+        fake = FakeRedis()
+        items = [{"id": "dddddddddddd", "name": "미장 통합", "market": "US", "currency": "USD", "source": "all", "created_date": "2026-11-15",
+                  "end_date": "2026-11-17", "capital": 7000.0, "capital_krw": 10_000_000, "fx_at_create": 1400,
+                  "managed": {"run_id": "r1", "ab": {"role": "decision", "pair": "ssssssssssss", "date": "2026-11-29 23:17", "value": 7000}}},
+                 {"id": "ssssssssssss", "name": "미장 통합 · 단순 방식", "market": "US", "currency": "USD", "source": "all", "created_date": "2026-11-15",
+                  "end_date": "2026-11-17", "capital": 7000.0, "managed": {"run_id": "r2", "strategy": "simple",
+                                                                            "ab": {"role": "simple", "pair": "dddddddddddd", "date": "2026-11-29 23:17", "value": 7000}}},
+                 {"id": "kkkkkkkkkkkk", "name": "국장", "market": "KR", "currency": "KRW", "source": "all", "created_date": "2026-11-15", "end_date": "2026-11-17",
+                  "capital": 1e7, "managed": {"run_id": "r3", "ab": {"role": "decision", "pair": "x", "date": "2026-11-29 23:17", "value": 1e7}}}]
+        fake.data[virtual._key("alice")] = json.dumps(items)
+        fake.data[virtual.ledger_key("alice", "dddddddddddd")] = json.dumps({"run_id": "r1", "cash": 7350.0, "held": {}})
+        fake.data[virtual.ledger_key("alice", "ssssssssssss")] = json.dumps({"run_id": "r2", "cash": 7100.0, "held": {}})
+        recs = {"generated_at": "2026-12-03 06:45", "combined_picks": [{"symbol": f"S{i}", "name": f"S{i}", "theme": "t"} for i in range(12)],
+                "ai_picks": [], "themes": []}
+
+        async def run():
+            with mock.patch.object(virtual, "redis", fake), \
+                    mock.patch.object(virtual, "get_json", new=mock.AsyncMock(side_effect=lambda key: json.loads(fake.data[key]) if key in fake.data else None)):
+                first = await virtual.create_index_blend_shadows("alice", recommendations=recs)
+                again = await virtual.create_index_blend_shadows("alice", recommendations=recs)
+            return first, again
+
+        created, again = asyncio.run(run())
+        self.assertEqual((len(created), again), (1, []))  # 미장 판단 모듈 원본만, 두 번 만들지 않음
+        shadow = created[0]
+        self.assertEqual(shadow["capital"], 7350.0)  # 원본의 지금 평가액
+        self.assertEqual(shadow["picks"][0], {"symbol": "SPY", "name": "S&P 500 (SPY ETF)", "weight": 0.5, "fixed": True})
+        self.assertEqual(len(shadow["picks"]), 11)
+        self.assertAlmostEqual(sum(pick["weight"] for pick in shadow["picks"]), 1.0)
+        managed = shadow["managed"]
+        self.assertEqual((managed["strategy"], managed["index_share"], managed["ab"]["role"]), ("simple", 0.5, "index_blend"))
+        self.assertEqual(managed["ab"]["peers"], {"dddddddddddd": 7350.0, "ssssssssssss": 7100.0})
+        self.assertEqual(shadow["requested_count"], 10)
+        self.assertNotIn(virtual.ledger_key("alice", shadow["id"]), fake.data)  # 장부는 서버가 처음 확인 때 만듦
+        self.assertEqual(len(json.loads(fake.data[virtual._key("alice")])), 4)
+
+    def test_rotation_shadow_waits_between_rotations(self):
+        from app.virtual import managed_params, rotation_due, visible_history
+
+        portfolio = {"market": "KR", "managed": {"rotate": True, "trail": 1.0, "rotate_every": 63, "since": "2026-12-03",
+                                                 "ab": {"date": "2026-12-03 07:46", "role": "rotation"}}}
+        self.assertEqual(managed_params(portfolio), (1.0, True))  # 고점 대비로 팔지 않음, 교체는 켬
+        history = [{"date": "2026-12-02", "generated_at": "2026-12-02 15:45"}, {"date": "2026-12-04", "generated_at": "2026-12-04 15:45"}]
+        # 처음 매수 전·뒤 석 달 안에는 나눈 때까지의 추천만
+        self.assertFalse(rotation_due(portfolio, {}, "2026-12-10 10:00"))
+        self.assertEqual(visible_history(portfolio, {}, history, "2026-12-10 10:00"), history[:1])
+        ledger = {"rotated_at": "2026-12-03 09:05"}
+        self.assertFalse(rotation_due(portfolio, ledger, "2027-02-20 10:00"))
+        self.assertTrue(rotation_due(portfolio, ledger, "2027-03-20 10:00"))  # 63거래일 넘으면 새 추천을 봄
+        self.assertEqual(visible_history(portfolio, ledger, history, "2027-03-20 10:00"), history)
+        self.assertTrue(rotation_due({"market": "KR", "managed": {"rotate": False}}, {}, "2026-12-10 10:00"))  # 다른 포트폴리오는 그대로
+
+    def test_rotation_book_swaps_whole_list(self):
+        from app.managed import Book
+
+        portfolio = {"source": "all", "capital": 3000, "requested_count": 3,
+                     "picks": [{"symbol": symbol, "name": symbol, "weight": 1 / 3} for symbol in ("A", "B", "C")]}
+        book = Book(portfolio, 0.0, 1.0, 0.05, True)
+        prices = {"A": 10.0, "B": 10.0, "C": 10.0, "D": 10.0, "E": 10.0}
+        old = {"date": "2026-12-02", "generated_at": "2026-12-02 15:45", "items": [{"symbol": s, "name": s, "kind": "combined"} for s in "ABC"]}
+        book.start(prices.get, "2026-12-03", old)
+        book.check_exits({"A": 20.0, "B": 10.0, "C": 10.0}.get, "2026-12-04")
+        book.check_exits({"A": 6.0, "B": 10.0, "C": 10.0}.get, "2026-12-05")
+        self.assertIn("A", book.held)  # −70%여도 고점 대비로는 팔지 않음(trail 1.0)
+        new = {"date": "2027-03-10", "generated_at": "2027-03-10 15:45", "items": [{"symbol": s, "name": s, "kind": "combined"} for s in "CDE"]}
+        book.rebalance(new, prices.get, "2027-03-11", known=lambda symbol: True)
+        self.assertEqual(sorted(book.held), ["C", "D", "E"])  # 교체 때 빠진 A·B는 팔고 새 종목으로 통째로
+
+    def test_create_rotation_shadows(self):
+        import asyncio
+        import json
+        from unittest import mock
+
+        from app import virtual
+
+        fake = FakeRedis()
+        items = [{"id": "dddddddddddd", "name": "국장 통합", "market": "KR", "currency": "KRW", "source": "all", "created_date": "2026-11-15",
+                  "end_date": "2026-11-17", "capital": 1e7, "capital_krw": 10_000_000,
+                  "managed": {"run_id": "r1", "ab": {"role": "decision", "pair": "ssssssssssss", "date": "2026-11-29 23:17", "value": 1e7}}},
+                 {"id": "ssssssssssss", "name": "국장 통합 · 단순 방식", "market": "KR", "currency": "KRW", "source": "all", "created_date": "2026-11-15",
+                  "end_date": "2026-11-17", "capital": 1e7, "managed": {"run_id": "r2", "strategy": "simple",
+                                                                          "ab": {"role": "simple", "pair": "dddddddddddd", "date": "2026-11-29 23:17", "value": 1e7}}}]
+        fake.data[virtual._key("alice")] = json.dumps(items)
+        fake.data[virtual.ledger_key("alice", "dddddddddddd")] = json.dumps({"run_id": "r1", "cash": 9_180_000.0, "held": {}})
+        fake.data[virtual.ledger_key("alice", "ssssssssssss")] = json.dumps({"run_id": "r2", "cash": 9_800_000.0, "held": {}})
+        recs = {"generated_at": "2026-12-02 15:45", "combined_picks": [{"symbol": f"{i:06d}", "name": f"S{i}", "theme": "t"} for i in range(12)],
+                "ai_picks": [], "themes": []}
+
+        async def run():
+            with mock.patch.object(virtual, "redis", fake), \
+                    mock.patch.object(virtual, "get_json", new=mock.AsyncMock(side_effect=lambda key: json.loads(fake.data[key]) if key in fake.data else None)):
+                return await virtual.create_rotation_shadows("alice", recommendations=recs), await virtual.create_rotation_shadows("alice", recommendations=recs)
+
+        created, again = asyncio.run(run())
+        self.assertEqual((len(created), again), (1, []))
+        shadow = created[0]
+        self.assertEqual((shadow["capital"], len(shadow["picks"]), shadow["requested_count"]), (9_180_000.0, 10, 10))
+        managed = shadow["managed"]
+        self.assertEqual((managed["rotate"], managed["trail"], managed["rotate_every"], managed["strategy"]), (True, 1.0, 63, "simple"))
+        self.assertEqual(managed["ab"]["role"], "rotation")
+        self.assertEqual(managed["ab"]["peers"], {"dddddddddddd": 9_180_000.0, "ssssssssssss": 9_800_000.0})
+
