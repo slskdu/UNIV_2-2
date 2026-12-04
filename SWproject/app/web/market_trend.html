@@ -60,6 +60,10 @@
                     <p class="analysis-meta" style="text-align:left;margin:0 0 8px">④와 같은 틀(5년 + 매달 출발 1년 운용, 같은 출발일 비교)로 지수 섞기·종목 수 늘리기·보유 기간 늘리기·지수 추세 추종을 지금 운용(판단 모듈)과 비교합니다. 비교만 하고 운용 중인 포트폴리오에는 적용하지 않습니다. 30분 넘게 걸립니다.</p>
                     <div class="order-form"><select id="st-market" aria-label="시장"><option value="us">미장</option><option value="kr">국장</option></select><button type="button" data-virtual-action="strategies">비교 실행 / 결과 보기</button></div>
                     <div id="st-result"></div></div>
+                <div class="briefing-card" style="margin-top:12px"><h4>⑧ 판단 기준 개선 검증</h4>
+                    <p class="analysis-meta" style="text-align:left;margin:0 0 8px">과거 약 5년 일봉으로 ① 근거 점수 가중치를 앞 3년으로 다시 맞춰 보고 ② 종목 고르는 방식(모멘텀·저변동성·분야 나누기 등)과 ③ 시장 폭(50일선 위 종목 비율) 약세장 기준을 지금 방식과 비교합니다. 마지막 1년은 떼어 두고 맨 끝에 한 번만 확인하며, '나은 비율'에는 90% 구간을 붙입니다. 실제 점수 계산과 운용은 바꾸지 않습니다. 30분 넘게 걸립니다.</p>
+                    <div class="order-form"><select id="im-market" aria-label="시장"><option value="kr">국장</option><option value="us">미장</option></select><select id="im-size" aria-label="표본"><option value="120">표본 120종목</option><option value="60">표본 60종목</option></select><button type="button" data-virtual-action="improve">검증 실행 / 결과 보기</button></div>
+                    <div id="im-result"></div></div>
             </div>
         </section>
         <section class="panel" id="account-panel" data-view="account" hidden style="margin-bottom: 18px;">

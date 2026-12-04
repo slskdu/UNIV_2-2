@@ -693,6 +693,35 @@ async def strategy_start(request: Request, market: Literal["kr", "us"] = Query("
                             lambda: run_strategy_study(_api(request), market))
 
 
+def _check_size(size: int) -> None:
+    from ..improve import SIZES
+
+    if size not in SIZES:
+        raise HTTPException(status_code=422, detail="표본은 60 또는 120종목만 고를 수 있습니다.")
+
+
+@router.get("/validation/improve")
+async def improve_status(market: Literal["kr", "us"] = Query("kr"), size: int = Query(60)):
+    """판단 기준 개선 검증(근거 가중치·고르는 방식·시장 폭 약세장, 떼어 둔 최근 1년) 결과 또는 진행 상황."""
+    from ..improve import get_improve
+
+    _check_size(size)
+    return await get_improve(market, size) or {"status": "none"}
+
+
+@router.post("/validation/improve")
+async def improve_start(request: Request, market: Literal["kr", "us"] = Query("kr"), size: int = Query(60),
+                        x_toss_order: str = Header("")):
+    """판단 기준 개선 검증을 시작합니다(몇십 분, 백그라운드). 실제 점수 계산·운용은 바꾸지 않습니다."""
+    from ..improve import get_improve, run_improve
+
+    _check_size(size)
+    if x_toss_order != "1":
+        raise HTTPException(status_code=403, detail="이 화면에서 보낸 요청만 받습니다.")
+    return await _start_job(request, f"improve:{market}:{size}", await get_improve(market, size),
+                            lambda: run_improve(_api(request), market, size))
+
+
 @router.get("/research/{kind}")
 async def research_status(kind: Literal["recs", "factors"], market: Literal["kr", "us"] = Query("kr")):
     """recs = 실제 추천 검증, factors = 근거별 성적표. 오늘 계산한 결과 또는 진행 상황."""

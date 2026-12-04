@@ -357,7 +357,16 @@ def history_context(prices: dict[str, list[dict[str, Any]]], index_candles: list
         return [row["close"] for row in rows if (row["date"] <= day if include_day else row["date"] < day)]
 
     weak_rule = options.pop("weak_rule", None)  # 약세장 판단 방식 바꿔 보기(검증)
-    weak = market_is_weak(upto(index_candles)[-WEAK_HISTORY:], weak_rule)
+    breadth = options.pop("breadth", None)  # 시장 폭(검증, app/improve.py): {"prev": {날짜: 비율}, "same": {...}} — 전날까지/그날까지
+    if weak_rule and weak_rule.startswith("breadth"):
+        # breadth40 = 표본 중 50일선 위 종목이 40% 미만이면 약세장, ma60+breadth40 같은 이름은 아래 두 조건을 모두
+        share = (breadth or {}).get("same" if include_day else "prev", {}).get(day)
+        limit = int(weak_rule.split("+")[0][len("breadth"):]) / 100
+        weak = share is not None and share < limit
+        if "+" in weak_rule:
+            weak = weak and bool(market_is_weak(upto(index_candles)[-WEAK_HISTORY:], weak_rule.split("+")[1]))
+    else:
+        weak = market_is_weak(upto(index_candles)[-WEAK_HISTORY:], weak_rule)
     return Context(weak_market=bool(weak), late=include_day, review=(reviews or {}).get(day, {}),
                    tech=lambda symbol: metrics(upto(prices.get(symbol, []))[-61:]),
                    rules=frozenset(ALL_RULES) if rules is None else rules, min_score=min_score, **options)

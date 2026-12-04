@@ -2421,3 +2421,87 @@ class Week14ResearchTest(unittest.TestCase):
         self.assertEqual(managed["ab"]["role"], "rotation")
         self.assertEqual(managed["ab"]["peers"], {"dddddddddddd": 9_180_000.0, "ssssssssssss": 9_800_000.0})
 
+
+class ImproveStudyTest(unittest.TestCase):
+    """판단 기준 개선 검증(12-03): 가중치 점수·분야 나누기·시장 폭·90% 구간·전체 흐름."""
+
+    def test_weighted_score_allows_reversed_factor(self):
+        from app.improve import weighted_score
+
+        self.assertEqual(weighted_score({"a": 1, "b": -1}, {"a": 1.0, "b": 1.0}), 50)
+        self.assertEqual(weighted_score({"a": 1, "b": -1}, {"a": 1.0, "b": -1.0}), 100)  # b를 거꾸로 보면 둘 다 긍정
+        self.assertIsNone(weighted_score({"a": 1}, {"a": 0.0}))
+        from app.improve import _spread
+
+        self.assertAlmostEqual(_spread([0.02] * 30, [], [-0.01] * 30), 0.03)
+        self.assertAlmostEqual(_spread([], [0.01] * 30, [-0.02] * 30), 0.03)  # −·0만 나오는 근거(예: 변동성)는 중립과 비교
+        self.assertIsNone(_spread([0.02] * 5, [0.0] * 30, []))  # 한쪽이 너무 적으면 내지 않음
+
+    def test_sector_snapshots_one_per_sector(self):
+        from app.improve import sector_snapshots
+
+        scores = {"2026-01-05": {f"S{i}": 100 - i for i in range(12)}}
+        sectors = {f"S{i}": "반도체" if i < 4 else f"분야{i}" for i in range(12)}
+        snapshot = sector_snapshots(scores, {}, sectors)[0]
+        self.assertEqual([item["symbol"] for item in snapshot["items"]], ["S0", "S4", "S5", "S6", "S7"])
+
+    def test_block_bootstrap_interval(self):
+        from app.validation import block_bootstrap
+
+        always = block_bootstrap([0.05] * 30, 12)
+        self.assertEqual(always["rate"], [1.0, 1.0])
+        mixed = block_bootstrap([0.05] * 15 + [-0.05] * 15, 12)  # 앞 절반은 이기고 뒤 절반은 짐(이어진 결과끼리 닮음)
+        self.assertLess(mixed["rate"][0], 0.5)
+        self.assertGreater(mixed["rate"][1], 0.5)
+        self.assertIsNone(block_bootstrap([0.1, 0.2], 12))
+
+    def test_breadth_weak_rule(self):
+        from app.managed import history_context
+
+        index = [{"date": f"2026-01-{day:02d}", "close": 100.0} for day in range(1, 29)]
+        breadth = {"prev": {"2026-01-28": 0.3}, "same": {"2026-01-28": 0.6}}
+        self.assertTrue(history_context({}, index, "2026-01-28", False, weak_rule="breadth40", breadth=breadth).weak_market)
+        self.assertFalse(history_context({}, index, "2026-01-28", True, weak_rule="breadth40", breadth=breadth).weak_market)
+        # 둘 다 조건: 지수가 60일선 아래가 아니면(자료 부족 포함) 약세장 아님
+        self.assertFalse(history_context({}, index, "2026-01-28", False, weak_rule="breadth40+ma60", breadth=breadth).weak_market)
+
+    def test_improve_study_runs(self):
+        import random
+
+        from app.improve import improve_study
+        from app.signals import TECHNICAL_KEYS
+
+        rng = random.Random(5)
+        days, day = [], date(2024, 1, 1)
+        while len(days) < 520:
+            if day.weekday() < 5:
+                days.append(day.isoformat())
+            day += timedelta(days=1)
+
+        def walk(drift: float) -> list[dict]:
+            price, rows = 100.0, []
+            for current in days:
+                opened = price * (1 + rng.uniform(-0.01, 0.01))
+                price = max(1.0, opened * (1 + drift + rng.uniform(-0.03, 0.03)))
+                rows.append({"date": current, "open": round(opened, 2), "close": round(price, 2), "volume": rng.randint(1000, 5000)})
+            return rows
+
+        series = {f"S{i:02d}": walk(rng.uniform(-0.002, 0.003)) for i in range(14)}
+        sectors = {symbol: f"분야{index % 5}" for index, symbol in enumerate(series)}
+        result = improve_study(series, {symbol: symbol for symbol in series}, sectors, walk(0.0005), "KR", window=40, step=20, holdout=60)
+        self.assertNotIn("error", result)
+        self.assertEqual([row["key"] for row in result["factors"]], list(TECHNICAL_KEYS))
+        self.assertTrue(all(abs(row["fitted_weight"]) <= 2 for row in result["factors"]))
+        self.assertEqual([row["key"] for row in result["quality"]], ["current", "fitted", "fitted_pos", "equal"])
+        spans = result["spans"]
+        self.assertLess(spans["fit"][1], spans["test"][0])
+        self.assertLess(spans["test"][1], spans["holdout"][0])
+        selection = {row["key"]: row for row in result["selection"]["rows"]}
+        self.assertEqual(set(selection), {"score_current", "score_fitted", "score_fitted_pos", "score_equal", "mom12", "lowvol", "score_lowvol", "sector", "index"})
+        self.assertTrue(all(row["count"] >= 3 for row in selection.values()))
+        self.assertIn("total", selection["sector"]["holdout"])
+        self.assertTrue(selection["score_fitted"]["beat_simple_ci"] is None or len(selection["score_fitted"]["beat_simple_ci"]) == 2)
+        weak = {row["key"] for row in result["weak"]["rows"]}
+        self.assertEqual(weak, {"weak_ma60", "weak_ma60_falling", "weak_breadth40", "weak_breadth50", "weak_breadth40+ma60"})
+        self.assertIsNotNone(result["breadth_now"])
+

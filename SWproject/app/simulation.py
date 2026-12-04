@@ -284,9 +284,10 @@ def run_backtest(series: dict[str, list[dict[str, Any]]], names: dict[str, str],
 
 # --- 자료 모으기 -----------------------------------------------------------------------------
 
-async def build_universe(api: TossApiClient, market: str) -> list[dict[str, str]]:
-    """분야(대분류)마다 시가총액 상위 PER_SECTOR개를 모아 거래대금 순으로 UNIVERSE_SIZE개. 하루 동안 캐시합니다."""
-    key = f"sim:universe:v1:{market}"
+async def build_universe(api: TossApiClient, market: str, size: int = UNIVERSE_SIZE, per_sector: int = PER_SECTOR) -> list[dict[str, str]]:
+    """분야(대분류)마다 시가총액 상위 per_sector개를 모아 거래대금 순으로 size개(분야 이름 포함). 하루 동안 캐시합니다.
+    12-03: 표본을 늘려 보는 검증(app/improve.py)용으로 size·per_sector를 받음(기본은 그대로 60개·분야당 3개)."""
+    key = f"sim:universe:v2:{market}" + ("" if (size, per_sector) == (UNIVERSE_SIZE, PER_SECTOR) else f":{size}:{per_sector}")
     cached = await get_json(key)
     if cached:
         return cached
@@ -299,13 +300,13 @@ async def build_universe(api: TossApiClient, market: str) -> list[dict[str, str]
             except TossApiError:
                 logger.exception("universe sector failed: %s", sector["sector_id"])
                 rows = []
-            for row in rows[:PER_SECTOR]:
+            for row in rows[:per_sector]:
                 if row.get("symbol") and row["symbol"] not in picked:
                     picked[row["symbol"]] = {"symbol": row["symbol"], "name": row.get("name") or row["symbol"],
-                                             "amount": float(row.get("tradingAmount") or 0)}
+                                             "amount": float(row.get("tradingAmount") or 0), "sector": sector.get("name") or ""}
             await asyncio.sleep(SECTOR_SPACING_SECONDS)
-    universe = sorted(picked.values(), key=lambda row: -row["amount"])[:UNIVERSE_SIZE]
-    universe = [{"symbol": row["symbol"], "name": row["name"]} for row in universe]
+    universe = sorted(picked.values(), key=lambda row: -row["amount"])[:size]
+    universe = [{"symbol": row["symbol"], "name": row["name"], "sector": row["sector"]} for row in universe]
     await set_json(key, universe, 24 * 60 * 60)
     return universe
 

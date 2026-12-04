@@ -380,10 +380,40 @@ def window_study(series: dict[str, list[dict[str, Any]]], index_rows: list[dict[
     return _summarize_windows(results, index_returns, windows, base, labels, order, window, step)
 
 
+CI_REPS = 1000
+CI_LEVEL = 0.9
+
+
+def block_bootstrap(diffs: list[float], block: int, reps: int = CI_REPS, seed: int = 7) -> dict[str, list[float]] | None:
+    """출발일이 한 달씩 겹치는 1년 운용이라 결과끼리 서로 닮음 → 이어진 몇 개(block)씩 묶어 다시 뽑는 방식(순환 블록 부트스트랩)으로
+    '나은 비율'과 '차이 중앙값'의 90% 구간을 구합니다. 구간이 넓으면(예: 30%~80%) 그 차이는 운일 수 있다는 뜻."""
+    import random
+
+    count = len(diffs)
+    if count < 4:
+        return None
+    rng = random.Random(seed)
+    block = max(1, min(block, count))
+    rates, medians = [], []
+    for _ in range(reps):
+        sample: list[float] = []
+        while len(sample) < count:
+            start = rng.randrange(count)
+            sample.extend(diffs[(start + offset) % count] for offset in range(block))
+        sample = sample[:count]
+        rates.append(sum(1 for value in sample if value > 0.002) / count)
+        medians.append(_median(sample))
+    low, high = (1 - CI_LEVEL) / 2, 1 - (1 - CI_LEVEL) / 2
+    return {"rate": [round(_quantile(rates, low), 3), round(_quantile(rates, high), 3)],
+            "median": [round(_quantile(medians, low), 4), round(_quantile(medians, high), 4)]}
+
+
 def _summarize_windows(results: dict[str, list[dict[str, float]]], index_returns: list[float | None], windows: list[dict[str, str]],
                        base: str, labels: dict[str, str], order: list[str], window: int, step: int) -> dict[str, Any]:
-    """출발일별 결과 → 방식별 중앙값·평균·하위 25%·가장 나쁨·낙폭 중앙값·지수보다 나은 비율·같은 출발일의 base보다 나은 비율."""
+    """출발일별 결과 → 방식별 중앙값·평균·하위 25%·가장 나쁨·낙폭 중앙값·지수보다 나은 비율·같은 출발일의 base보다 나은 비율.
+    12-03: 나은 비율·차이 중앙값에 90% 구간(블록 부트스트랩, 블록 = 1년 운용이 겹치는 출발일 수)."""
     reference = [item["total"] for item in results[base]]
+    block = max(1, round(window / step))
     rows_out = []
     for key in order:
         totals = [item["total"] for item in results[key]]
@@ -391,7 +421,11 @@ def _summarize_windows(results: dict[str, list[dict[str, float]]], index_returns
             continue
         pairs = list(zip(totals, reference))
         vs_index = [(value, index) for value, index in zip(totals, index_returns) if index is not None]
+        base_ci = None if key == base else block_bootstrap([value - other for value, other in pairs], block)
+        index_ci = block_bootstrap([value - index for value, index in vs_index], block) if vs_index else None
         rows_out.append({
+            "beat_simple_ci": base_ci["rate"] if base_ci else None, "median_vs_simple_ci": base_ci["median"] if base_ci else None,
+            "beat_index_ci": index_ci["rate"] if index_ci else None,
             "key": key, "label": labels[key], "count": len(totals),
             "median": round(_median(totals), 4), "mean": round(sum(totals) / len(totals), 4),
             "p25": round(_quantile(totals, 0.25), 4), "worst": round(min(totals), 4),
@@ -663,7 +697,7 @@ async def _long_candles(api: Any, symbol: str) -> list[dict[str, Any]]:
 
 def _key(market: str) -> str:
     # v5: 자투리 돈이 매수 후보를 지우던 버그 고친 뒤(v4: 약 2.5년·4구간, v3: 11-29 운용 기준·약세장 방식·근거 약화 후보)
-    return f"val:result:v10:{market}:{datetime.now(KST).date().isoformat()}"  # v6: 약 5년·5구간, v7: 두 방식 섞기, v8: 출발일 바꿔 보기, v9: 국장 근거 약화 매도 끔, v10: 약세장 기준 비교
+    return f"val:result:v11:{market}:{datetime.now(KST).date().isoformat()}"  # v6: 약 5년·5구간, v7: 두 방식 섞기, v8: 출발일 바꿔 보기, v9: 국장 근거 약화 매도 끔, v10: 약세장 기준 비교, v11: 나은 비율 90% 구간
 
 
 async def get_validation(market: str) -> dict[str, Any] | None:
@@ -674,6 +708,14 @@ async def _load_inputs(api: Any, market: str, key: str, state: dict[str, Any]) -
     """검증 표본(시뮬레이션과 같은 60종목)의 약 5년 일봉과 지수 일봉."""
     universe = await build_universe(api, market)
     names = {row["symbol"]: row["name"] for row in universe}
+    await set_json(key, {**state, "progress": "과거 주가를 모으는 중"}, RESULT_TTL)
+    series = await _load_candles(api, [row["symbol"] for row in universe])
+    index_symbol, index_name = MARKET_GAUGES[market.upper()][0]
+    return series, names, await _long_candles(api, index_symbol), index_name
+
+
+async def _load_candles(api: Any, symbols: list[str]) -> dict[str, list[dict[str, Any]]]:
+    """약 5년치 일봉(조회 한도에 맞춰 동시에 CANDLE_CONCURRENCY개씩). 근거 계산에 모자란 종목은 뺍니다(지수는 그대로)."""
     semaphore = asyncio.Semaphore(CANDLE_CONCURRENCY)
 
     async def load(symbol: str) -> tuple[str, list[dict[str, Any]]]:
@@ -684,14 +726,14 @@ async def _load_inputs(api: Any, market: str, key: str, state: dict[str, Any]) -
                 logger.exception("validation candles failed: %s", symbol)
                 return symbol, []
 
-    await set_json(key, {**state, "progress": "과거 주가를 모으는 중"}, RESULT_TTL)
-    series = {symbol: rows for symbol, rows in await asyncio.gather(*(load(row["symbol"]) for row in universe)) if len(rows) > MIN_HISTORY}
-    index_symbol, index_name = MARKET_GAUGES[market.upper()][0]
-    return series, names, await _long_candles(api, index_symbol), index_name
+    loaded = await asyncio.gather(*(load(symbol) for symbol in symbols))
+    if len(symbols) == 1:
+        return dict(loaded)
+    return {symbol: rows for symbol, rows in loaded if len(rows) > MIN_HISTORY}
 
 
 def _strategy_key(market: str) -> str:
-    return f"val:strategy:v1:{market}:{datetime.now(KST).date().isoformat()}"
+    return f"val:strategy:v2:{market}:{datetime.now(KST).date().isoformat()}"
 
 
 async def get_strategy_study(market: str) -> dict[str, Any] | None:

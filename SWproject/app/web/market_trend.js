@@ -1056,6 +1056,37 @@
                 <tr>${horizons.map(() => "<th>지수 대비 평균</th><th>지수보다 나은 비율(건수)</th>").join("")}</tr></thead><tbody>${rows || `<tr><td colspan="${3 + horizons.length * 2}" class="code">아직 채점할 기록이 없습니다.</td></tr>`}</tbody></table></div>
                 <p class="analysis-meta" style="text-align:left;margin-top:6px">신호 +는 근거 점수를 올리는 쪽, −는 내리는 쪽입니다(예: 변동성 −는 변동성이 크다는 뜻). '+와 −의 차이'가 꾸준히 +이면 그 근거가 실제로 통한 것입니다. 관측 ${data.small_sample}건 미만은 '적음'. 지금은 기록이 며칠뿐이라 가중치는 바꾸지 않습니다.</p>`;
         }
+        // ⑧ 판단 기준 개선 검증
+        function renderImprove(root, data) {
+            if (jobPending(root, data)) return;
+            const p = value => value === null || value === undefined ? "-" : pct(value);
+            const cell = value => `<td class="${pctClass(value)}">${p(value)}</td>`;
+            const spans = data.spans || {};
+            const span = name => spans[name] ? `${escapeHtml(spans[name][0])} ~ ${escapeHtml(spans[name][1])}` : "-";
+            const periodNames = { fit: "정하는 기간", test: "확인 기간", holdout: "떼어 둔 최근 1년" };
+            const spreadCells = (row, horizon) => ["fit", "test", "holdout"].map(period => { const item = ((row.periods || {})[period] || {})[horizon] || {};
+                return `<td class="${pctClass(item.spread)}">${p(item.spread)}</td>`; }).join("");
+            const mark = ok => ok ? "○" : "×";
+            const factorRows = (data.factors || []).map(row => `<tr><td style="text-align:left">${escapeHtml(row.label)}</td><td>${row.current_weight}</td><td class="${pctClass(row.fitted_weight)}"><strong>${row.fitted_weight > 0 ? "+" : ""}${row.fitted_weight}</strong></td>${spreadCells(row, "20")}${spreadCells(row, "5")}<td>${mark(row.same_direction?.test)} / ${mark(row.same_direction?.holdout)}</td></tr>`).join("");
+            const icCell = item => !item || item.ic === null || item.ic === undefined ? "<td>-</td>" : `<td class="${pctClass(item.ic)}">${item.ic.toFixed(3)} <span class="code">(t ${item.t ?? "-"})</span></td>`;
+            const qualityRows = (data.quality || []).map(row => `<tr><td style="text-align:left">${escapeHtml(row.label)}</td>${icCell(row.fit)}${icCell(row.test)}${icCell(row.holdout)}</tr>`).join("");
+            const compareTable = (block, baseName) => { if (!block || !block.rows) return "<p class=\"code\">계산 못 함</p>";
+                const rows = block.rows.map(row => `<tr><td style="text-align:left">${escapeHtml(row.label)}</td>${cell(row.median)}${cell(row.p25)}${cell(row.worst)}<td>${p(row.median_drawdown)}</td><td>${row.key === "index" ? "-" : shareCi(row.beat_index, row.beat_index_ci)}</td><td><strong>${row.key === block.base ? "기준" : shareCi(row.beat_simple, row.beat_simple_ci)}</strong></td>${row.key === block.base ? "<td>-</td>" : cell(row.median_vs_simple)}${cell(row.holdout?.total)}${cell(row.holdout?.excess)}</tr>`).join("");
+                return `<p class="code" style="margin:4px 0">매달 출발 1년 운용 ${block.count}번(${escapeHtml(block.first_start || "-")} ~ ${escapeHtml(block.last_end || "-")}, 같은 기간 지수 중앙값 ${p(block.index_median)}) · 떼어 둔 최근 1년(${escapeHtml((block.holdout_span || []).join(" ~ "))}) 지수 ${p(block.holdout_index)} · 괄호는 90% 구간</p>
+                    <div class="table-wrap"><table class="sim-table"><thead><tr><th>방식</th><th>1년 수익 중앙값</th><th>나쁜 쪽 25%</th><th>가장 나쁨</th><th>낙폭 중앙값</th><th>지수보다 나은 비율</th><th>${escapeHtml(baseName)}보다 나은 비율</th><th>차이 중앙값</th><th>떼어 둔 1년 수익</th><th>떼어 둔 1년 지수 대비</th></tr></thead><tbody>${rows}</tbody></table></div>`; };
+            root.innerHTML = `<p class="code">표본 ${data.universe}종목(${data.size}개 요청) · ${data.days}거래일 · 정하는 기간 ${span("fit")} · 확인 기간 ${span("test")} · 떼어 둔 기간 ${span("holdout")} · 지수 ${escapeHtml(data.index_name || "")} · ${escapeHtml(data.finished_at || "")} 계산</p>
+                <h4 style="margin:10px 0 4px">① 근거별 5년 성적과 맞춘 가중치 <span class="code">'+ 신호 종목 − (− 신호 종목)'의 그 뒤 지수 대비 평균 차이 · 가중치는 정하는 기간의 20거래일 차이로(가장 큰 것을 2로), −면 그 근거를 거꾸로 보는 게 나았다는 뜻</span></h4>
+                <div class="table-wrap"><table class="sim-table"><thead><tr><th rowspan="2">근거</th><th rowspan="2">지금 가중치</th><th rowspan="2">맞춘 가중치</th><th colspan="3">20거래일 뒤 차이</th><th colspan="3">5거래일 뒤 차이</th><th rowspan="2">같은 방향(확인/떼어 둔)</th></tr>
+                <tr>${["fit", "test", "holdout", "fit", "test", "holdout"].map(name => `<th>${periodNames[name]}</th>`).join("")}</tr></thead><tbody>${factorRows}</tbody></table></div>
+                <h4 style="margin:12px 0 4px">점수 품질(순위 상관, IC) <span class="code">날마다 점수 순위와 그 뒤 20거래일 지수 대비 수익률 순위의 상관 평균 · 0.03~0.05면 쓸 만한 편, t가 2 넘으면 우연이 아닐 가능성 높음</span></h4>
+                <div class="table-wrap"><table class="sim-table"><thead><tr><th>가중치</th><th>정하는 기간</th><th>확인 기간</th><th>떼어 둔 최근 1년</th></tr></thead><tbody>${qualityRows}</tbody></table></div>
+                <h4 style="margin:12px 0 4px">② 종목 고르는 방식 <span class="code">모두 단순 방식(고점 대비 하락으로만 팔기)으로 운용, 지금 = 근거 점수 상위 5 · '맞춘 가중치'의 출발일 비교는 대부분 가중치를 정한 기간 안이라 좋게 나오므로 떼어 둔 1년과 위 점수 품질(확인·떼어 둔 기간)로 판단</span></h4>
+                ${compareTable(data.selection, "지금 점수")}
+                ${(data.selection?.skipped || []).length ? `<p class="code" style="margin:4px 0">고를 종목이 없어 뺀 방식: ${escapeHtml(data.selection.skipped.join(", "))}(맞춘 가중치가 모두 −라 '+만' 남기면 근거가 없음)</p>` : ""}
+                <h4 style="margin:12px 0 4px">③ 약세장 기준(시장 폭) <span class="code">판단 모듈(지금 운용 규칙)로 운용 · 지금 표본 중 ${data.breadth_now !== null && data.breadth_now !== undefined ? Math.round(data.breadth_now * 100) + "%" : "-"}가 50일선 위(${escapeHtml(data.breadth_day || "")})</span></h4>
+                ${compareTable(data.weak, "지금 기준")}
+                <p class="analysis-meta" style="text-align:left;margin-top:6px">한계: 기사·수급·AI 판단은 과거 기록이 없어 빠졌고(일봉 근거 7가지만), 지금 상장 종목만 표본(생존 편향)입니다. 떼어 둔 최근 1년은 한 번의 결과라 운이 섞입니다. 가중치·방식을 바꾸려면 그림자 포트폴리오로 먼저 확인하는 것을 권합니다.</p>`;
+        }
         // ⑦ 전략 후보 비교
         function renderStrategies(root, data) {
             if (jobPending(root, data)) return;
@@ -1065,7 +1096,7 @@
             const folds = values => (values || []).map(value => `<span class="${pctClass(value)}">${p(value)}</span>`).join(" / ");
             const fullRows = data.rows.map(row => `<tr><td class="code" style="text-align:left">${escapeHtml(row.group)}</td><td style="text-align:left">${escapeHtml(row.label)}</td>${cell(row.total)}<td>${folds(row.folds)}</td><td>${p(row.max_drawdown)}</td><td>${row.trades ?? "-"}</td><td><strong>${escapeHtml(row.verdict)}</strong></td></tr>`).join("");
             const win = data.windows || {};
-            const winRows = (win.rows || []).map(row => `<tr><td class="code" style="text-align:left">${escapeHtml(row.group || "")}</td><td style="text-align:left">${escapeHtml(row.label)}</td>${cell(row.median)}${cell(row.p25)}${cell(row.worst)}<td>${p(row.median_drawdown)}</td><td><strong>${row.key === "index" ? "-" : share(row.beat_index)}</strong></td><td>${row.key === win.base ? "기준" : share(row.beat_simple)}</td>${row.key === win.base ? "<td>-</td>" : cell(row.median_vs_simple)}</tr>`).join("");
+            const winRows = (win.rows || []).map(row => `<tr><td class="code" style="text-align:left">${escapeHtml(row.group || "")}</td><td style="text-align:left">${escapeHtml(row.label)}</td>${cell(row.median)}${cell(row.p25)}${cell(row.worst)}<td>${p(row.median_drawdown)}</td><td><strong>${row.key === "index" ? "-" : shareCi(row.beat_index, row.beat_index_ci)}</strong></td><td>${row.key === win.base ? "기준" : shareCi(row.beat_simple, row.beat_simple_ci)}</td>${row.key === win.base ? "<td>-</td>" : cell(row.median_vs_simple)}</tr>`).join("");
             root.innerHTML = `<p class="code">${escapeHtml(data.first_day)} ~ ${escapeHtml(data.last_day)} · ${data.days}거래일 · 표본 ${data.universe}종목 · 지수 ${escapeHtml(data.index_name || "")} · ${escapeHtml(data.finished_at || "")} 계산 · 운용 중인 포트폴리오에는 적용하지 않음</p>
                 <h4 style="margin:8px 0 4px">5년 한 번 <span class="code">구간별(약 1년씩) 판정은 '판단 모듈(지금 운용)'과 비교</span></h4>
                 <div class="table-wrap"><table class="sim-table"><thead><tr><th>묶음</th><th>후보</th><th>5년 전체</th><th>구간별</th><th>최대 낙폭</th><th>매매 수</th><th>판정</th></tr></thead><tbody>${fullRows}</tbody></table></div>
@@ -1094,14 +1125,14 @@
             const share = value => value === null || value === undefined ? "-" : `${Math.round(value * 100)}%`;
             const windowBox = win ? `<h4 style="margin:12px 0 4px">출발일 바꿔 보기 <span class="code">${escapeHtml(win.first_start || "")} ~ ${escapeHtml(win.last_end || "")} 사이 약 ${Math.round(win.step_days / 21)}달마다 새로 시작한 ${win.window_days}거래일(약 1년) 운용 ${win.count}번 · 같은 기간 지수 중앙값 ${p(win.index_median)} · 5종목에 몰아 사서 한 번의 결과는 운이 크게 섞이므로 '보통'과 '얼마나 자주'를 봄</span></h4>
                 <div class="table-wrap"><table class="sim-table"><thead><tr><th>방식</th><th>1년 수익 중앙값</th><th>평균</th><th>나쁜 쪽 25%</th><th>가장 나쁨</th><th>낙폭 중앙값</th><th>지수보다 나은 비율</th><th>단순보다 나은 비율</th><th>단순 대비 중앙값</th></tr></thead><tbody>
-                ${win.rows.map(item => `<tr><td>${escapeHtml(item.label)}</td>${cell(item.median)}${cell(item.mean)}${cell(item.p25)}${cell(item.worst)}<td>${p(item.median_drawdown)}</td><td>${share(item.beat_index)}</td><td><strong>${item.key === "simple" ? "기준" : share(item.beat_simple)}</strong></td>${item.key === "simple" ? "<td>-</td>" : cell(item.median_vs_simple)}</tr>`).join("")}</tbody></table></div>` : "";
+                ${win.rows.map(item => `<tr><td>${escapeHtml(item.label)}</td>${cell(item.median)}${cell(item.mean)}${cell(item.p25)}${cell(item.worst)}<td>${p(item.median_drawdown)}</td><td>${shareCi(item.beat_index, item.beat_index_ci)}</td><td><strong>${item.key === "simple" ? "기준" : shareCi(item.beat_simple, item.beat_simple_ci)}</strong></td>${item.key === "simple" ? "<td>-</td>" : cell(item.median_vs_simple)}</tr>`).join("")}</tbody></table></div>` : "";
             const weak = data.weak && data.weak.rows ? data.weak : null;
             const weakWin = weak && weak.windows && weak.windows.rows ? weak.windows : null;
             const weakBox = weak ? `<h4 style="margin:12px 0 4px">약세장 판단 기준 <span class="code">판단 모듈은 그대로, '약세장인지'만 바꿔 봄 · 약세장이면 살 때마다 절반·최소 근거 60점·고점 대비 −7%</span></h4>
                 <div class="table-wrap"><table class="sim-table"><thead><tr><th>약세장 기준</th><th>5년 전체</th><th>구간별(약 1년씩)</th><th>최대 낙폭</th><th>매매 수</th><th>판정(지금 기준 대비)</th></tr></thead><tbody>
                 ${weak.rows.map(item => `<tr><td>${escapeHtml(item.label)}</td>${cell(item.total)}<td>${folds(item.folds)}</td><td>${p(item.max_drawdown)}</td><td>${item.trades ?? "-"}</td><td><strong>${escapeHtml(item.verdict)}</strong></td></tr>`).join("")}</tbody></table></div>
                 ${weakWin ? `<div class="table-wrap" style="margin-top:6px"><table class="sim-table"><thead><tr><th>약세장 기준(매달 출발 1년 ${weakWin.count}번)</th><th>1년 수익 중앙값</th><th>나쁜 쪽 25%</th><th>가장 나쁨</th><th>낙폭 중앙값</th><th>지수보다 나은 비율</th><th>지금 기준보다 나은 비율</th><th>지금 기준 대비 중앙값</th></tr></thead><tbody>
-                ${weakWin.rows.map(item => `<tr><td>${escapeHtml(item.label)}</td>${cell(item.median)}${cell(item.p25)}${cell(item.worst)}<td>${p(item.median_drawdown)}</td><td>${share(item.beat_index)}</td><td><strong>${item.key === weakWin.base ? "기준" : share(item.beat_simple)}</strong></td>${item.key === weakWin.base ? "<td>-</td>" : cell(item.median_vs_simple)}</tr>`).join("")}</tbody></table></div>` : ""}` : "";
+                ${weakWin.rows.map(item => `<tr><td>${escapeHtml(item.label)}</td>${cell(item.median)}${cell(item.p25)}${cell(item.worst)}<td>${p(item.median_drawdown)}</td><td>${shareCi(item.beat_index, item.beat_index_ci)}</td><td><strong>${item.key === weakWin.base ? "기준" : shareCi(item.beat_simple, item.beat_simple_ci)}</strong></td>${item.key === weakWin.base ? "<td>-</td>" : cell(item.median_vs_simple)}</tr>`).join("")}</tbody></table></div>` : ""}` : "";
             const hedge = data.hedge;
             const hedgeBox = hedge ? `<h4 style="margin:12px 0 4px">약세장 인버스 ETF(${escapeHtml(hedge.name)} ${escapeHtml(hedge.symbol)}) 더하기 <span class="code">지수가 60일선·20일선 모두 아래면 다음 날 시가에 놀고 있는 현금으로 사고, 20일선 위로 올라오거나 최대 보유 기간이 되면 팜 · 같은 기간 ETF 자체 ${p(hedge.etf_return)}</span></h4>
                 <div class="table-wrap"><table class="sim-table"><thead><tr><th>비중 · 최대 보유</th><th>전체</th><th>구간별(약 1년씩)</th><th>최대 낙폭</th><th>인버스 매매·보유일</th><th>판정</th></tr></thead><tbody>
@@ -1364,6 +1395,21 @@
                     }
                 } catch (error) { root.innerHTML = `<p class="error">${escapeHtml(error.message)}</p>`; }
                 button.disabled = false;
+            } else if (action === "improve") {
+                const root = document.getElementById("im-result");
+                const url = `/api/v1/validation/improve?market=${encodeURIComponent(document.getElementById("im-market").value)}&size=${encodeURIComponent(document.getElementById("im-size").value)}`;
+                button.disabled = true;
+                try {
+                    let data = await fetchJson(url);
+                    if (data.status === "none" || data.status === "error") data = await sendJson(url, undefined, "POST");
+                    renderImprove(root, data);
+                    for (let tries = 0; data.status === "running" && tries < 720; tries++) {
+                        await new Promise(resolve => setTimeout(resolve, 5000));
+                        data = await fetchJson(url);
+                        renderImprove(root, data);
+                    }
+                } catch (error) { root.innerHTML = `<p class="error">${escapeHtml(error.message)}</p>`; }
+                button.disabled = false;
             } else if (action === "research" || action === "strategies") {
                 const target = action === "strategies" ? "st" : button.dataset.target;
                 const root = document.getElementById(`${target}-result`);
@@ -1470,6 +1516,8 @@
         // 추천 성과 검증: ① 과거 데이터 시뮬레이션(백테스트) ② 실제 추천 기록 추적.
         let simulationTimer = null, simulationRequest = 0;
         const nearZero = value => Math.abs(value) < 0.00005;
+        const shareCi = (value, ci) => value === null || value === undefined ? "-"
+            : `${Math.round(value * 100)}%${ci ? ` <span class="code">(${Math.round(ci[0] * 100)}~${Math.round(ci[1] * 100)}%)</span>` : ""}`;
         const pct = value => value === null || value === undefined ? "-" : nearZero(value) ? "0.00%" : `${value > 0 ? "+" : ""}${(value * 100).toFixed(2)}%`;
         const pctClass = value => value === null || value === undefined || nearZero(value) ? "" : value > 0 ? "positive" : value < 0 ? "negative" : "";
         function validationShell() {
