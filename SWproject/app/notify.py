@@ -30,7 +30,8 @@ def enabled(kind: str = "") -> bool:
     settings = get_settings()
     if not settings.discord_webhook_url:
         return False
-    return {"close": settings.notify_market_close, "trades": settings.notify_trades, "errors": settings.notify_errors}.get(kind, True)
+    return {"close": settings.notify_market_close, "trades": settings.notify_trades, "errors": settings.notify_errors,
+            "alerts": settings.notify_stock_alerts}.get(kind, True)
 
 
 def _clip(text: str, size: int) -> str:

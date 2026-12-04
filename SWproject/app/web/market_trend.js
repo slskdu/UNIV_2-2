@@ -693,10 +693,12 @@
                 <h3>미체결 주문</h3>${orders}
                 <h3>주문 내역 <span class="code">최근 7일 체결·취소 · 토스증권 기준</span> <button type="button" class="ghost" data-action="history">불러오기</button></h3>
                 <div id="order-history"><p class="analysis-meta" style="text-align:left">불러오기를 누르면 최근 7일 동안 끝난 주문(체결·취소·거부)을 보여 줍니다.</p></div>
+                ${ALERT_BLOCK}
                 <h3>보유·관심 종목 현황 <span class="code">최근 등락 · 20·60일 흐름 · 평균선 · 변동성 · 유의사항 · 보유 손익 · 기사 논조</span></h3>
                 <div class="form-row" style="margin-bottom:4px"><input id="watch-symbol" placeholder="관심 종목 이름 또는 코드 (삼성전자, NVDA)" aria-label="관심 종목 이름 또는 코드" autocomplete="off" data-search="watch" style="width:260px"><button type="button" data-action="watch-add">관심 종목 추가</button></div><div class="search-results" id="watch-search"></div>
                 <div id="stock-status"><p class="analysis-meta" style="text-align:left">종목 현황을 불러오는 중입니다.</p></div>`;
             loadStockStatus();
+            loadStockAlerts();
             if (pendingOrder) { const order = pendingOrder; pendingOrder = null; fillOrder(order.symbol, order.side, order.quantity); }
         }
         async function loadOrderHistory() {
@@ -727,6 +729,52 @@
                 root.innerHTML = status.stocks.length ? `<div class="briefing-grid">${status.stocks.map(stock => `<div class="briefing-card status-card"><div class="chip-row"><strong class="clickable" data-symbol="${escapeHtml(stock.symbol)}" title="기간별 주가 흐름·기사 보기">${escapeHtml(stock.name)}</strong><span class="code">${escapeHtml(stock.symbol)}</span>${stock.held ? '<span class="chip pos">보유</span>' : ""}${watched.has(stock.symbol) ? '<span class="chip">관심</span>' : ""}<button type="button" class="ghost" data-action="buy" data-symbol-value="${escapeHtml(stock.symbol)}">매수</button>${stock.held ? `<button type="button" class="ghost" data-action="sell" data-symbol-value="${escapeHtml(stock.symbol)}">매도</button>` : ""}${watched.has(stock.symbol) ? `<button type="button" class="ghost" data-action="watch-remove" data-symbol-value="${escapeHtml(stock.symbol)}">관심 해제</button>` : ""}</div><ul>${stock.lines.map(line => `<li class="line-${line.tone}">${escapeHtml(line.text)}</li>`).join("")}</ul>${stock.exit_signal ? `<div class="chip-row" style="margin-top:6px"><span class="code">매도 신호</span>${signalChip(stock.exit_signal)}</div>${signalList(stock.exit_signal)}` : ""}${stock.news_loaded ? "" : '<div class="code">기사 논조는 종목 이름을 눌러 기사를 한 번 불러오면 함께 표시됩니다.</div>'}</div>`).join("")}</div>` : '<p class="analysis-meta" style="text-align:left">보유 종목도 관심 종목도 없습니다. 위에서 관심 종목을 추가해 보세요.</p>';
             } catch (error) { root.innerHTML = `<p class="error">종목 현황을 불러오지 못했습니다. (${escapeHtml(error.message)})</p>`; }
         }
+        // 종목 소식 알림(app/stock_alerts.py): 보유·관심·자동 운용 종목의 새 기사(강한 호재·악재만)와 하루 두 번 정리.
+        const ALERT_BLOCK = `<h3>종목 소식 알림 <span class="code">고른 종목의 새 기사 중 강한 호재·악재를 30분마다 · 장 시작 전·장 마감 뒤 종목별 소식과 볼 점 정리</span></h3>
+                <div id="stock-alerts"><p class="analysis-meta" style="text-align:left">알림 설정을 불러오는 중입니다.</p></div>`;
+        const ALERT_TONE = { "호재": "pos", "악재": "neg" };
+        function alertCheck(id, checked, label, title = "") {
+            return `<label class="code"${title ? ` title="${escapeHtml(title)}"` : ""}><input type="checkbox" id="${id}"${checked ? " checked" : ""}> ${escapeHtml(label)}</label>`;
+        }
+        function alertFeedItem(item) {
+            const market = { KR: "국장", US: "미장" }[item.market] || item.market;
+            if (item.kind === "news") {
+                return `<div class="briefing-row"><span><span class="code">${escapeHtml(item.time)}</span> <span class="chip ${ALERT_TONE[item.tone] || ""}">${escapeHtml(item.label)} · ${escapeHtml(item.by)}</span> <strong>${escapeHtml(item.name)}</strong> <span class="code">${escapeHtml(market)}</span> <a href="${escapeHtml(item.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(item.title)}</a> <span class="code">${escapeHtml(item.publisher || "")} ${escapeHtml(item.published_at || "")}</span></span></div>`;
+            }
+            const what = item.kind === "daily_open" ? "장 시작 전 소식·볼 점" : "장 마감 소식 정리";
+            const rows = item.items.map(row => `<li style="margin:6px 0"><strong>${escapeHtml(row.name)}</strong> <span class="code">${escapeHtml((row.sources || []).map(source => ({ real: "보유", watch: "관심", virtual: "자동 운용" })[source] || source).join("·"))} · ${escapeHtml(row.price || "")} · 기사 ${row.count}건(호재 ${row.positive}·악재 ${row.negative}) · ${escapeHtml(row.by)}</span> <span class="chip ${row.tone === "긍정" ? "pos" : row.tone === "부정" ? "neg" : ""}">${escapeHtml(row.tone)}</span><div>소식: ${escapeHtml(row.news)}</div>${row.outlook ? `<div>볼 점: ${escapeHtml(row.outlook)}</div>` : ""}${(row.articles || []).length ? `<div class="code">${row.articles.map(article => `<a href="${escapeHtml(article.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(article.title)}</a>`).join(" · ")}</div>` : ""}</li>`).join("");
+            return `<details style="border-bottom:1px solid #edf0f4;padding:6px 0"><summary style="cursor:pointer"><span class="code">${escapeHtml(item.time)}</span> <strong>${escapeHtml(market)} ${what}</strong> <span class="code">${escapeHtml(item.day || "")} · ${item.items.length}종목</span></summary><ul style="margin:4px 0;padding-left:18px">${rows}</ul><p class="code">참고용 정리입니다. 매수·매도 권유가 아닙니다.</p></details>`;
+        }
+        async function loadStockAlerts(data) {
+            const root = document.getElementById("stock-alerts");
+            if (!root) return;
+            try {
+                const [view, feed] = await Promise.all([data ? Promise.resolve(data) : fetchJson("/api/v1/alerts/settings"), fetchJson("/api/v1/alerts")]);
+                const s = view.settings;
+                const targets = view.targets.length
+                    ? view.targets.map(target => `<span class="chip${target.active ? "" : " muted"}" style="${target.active ? "" : "opacity:.45"}" title="${escapeHtml(target.sources.map(source => view.source_labels[source]).join("·"))}">${escapeHtml(target.name)}</span>`).join("")
+                    : '<span class="code">대상 종목이 없습니다.</span>';
+                root.innerHTML = `<div class="briefing-card">
+                    <div class="chip-row">${alertCheck("al-enabled", s.enabled, "알림 켜기")}<span class="chip ${s.enabled ? "pos" : ""}">${s.enabled ? "켜짐" : "꺼짐"}</span></div>
+                    <div class="chip-row" style="margin-top:6px"><span class="code">대상</span>${alertCheck("al-src-real", s.sources.real, "실제 계좌 보유", "토스 키가 연결돼 있어야 합니다")}${alertCheck("al-src-watch", s.sources.watch, "관심 종목")}${alertCheck("al-src-virtual", s.sources.virtual, "가상 자동 운용 보유", "자동 운용 포트폴리오가 지금 가진 종목(계속 보유하는 지수 ETF 제외)")}</div>
+                    <div class="chip-row" style="margin-top:6px"><span class="code">받을 알림</span>${alertCheck("al-realtime", s.realtime, "새 기사(강한 호재·악재, 30분마다)")}${alertCheck("al-open", s.daily_open, "장 시작 전 정리")}${alertCheck("al-close", s.daily_close, "장 마감 정리")}</div>
+                    <div class="chip-row" style="margin-top:6px"><span class="code">받는 곳</span>${alertCheck("al-ch-web", s.channels.web, "이 화면")}${alertCheck("al-ch-discord", s.channels.discord, view.discord_available ? "Discord" : "Discord(서버에 웹훅이 없어 보내지 않음)")}<button type="button" data-action="alerts-save">알림 설정 저장</button></div>
+                    <div class="chip-row" style="margin-top:8px"><span class="code">대상 종목 ${view.targets.filter(target => target.active).length}개</span>${targets}</div>
+                    ${view.notes.map(note => `<div class="code">${escapeHtml(note)}</div>`).join("")}
+                    <p class="code" style="margin-top:6px">장 시작 전: 국장 08:20, 미장 22:30(서머타임 21:30) · 장 마감 정리: 마감 30분 뒤. 새 기사는 Google 뉴스 기준이라 몇십 분 늦을 수 있고, 종목을 처음 볼 때 이미 나온 기사는 알리지 않습니다.</p></div>
+                    <h4 style="margin:10px 0 4px">받은 알림 <span class="code">최근 ${feed.items.length}건</span></h4>
+                    ${feed.items.length ? feed.items.map(alertFeedItem).join("") : '<p class="analysis-meta" style="text-align:left">아직 받은 알림이 없습니다.</p>'}`;
+            } catch (error) { root.innerHTML = `<p class="error">알림 설정을 불러오지 못했습니다. (${escapeHtml(error.message)})</p>`; }
+        }
+        async function saveStockAlerts() {
+            const on = id => document.getElementById(id).checked;
+            const view = await sendJson("/api/v1/alerts/settings", {
+                enabled: on("al-enabled"), realtime: on("al-realtime"), daily_open: on("al-open"), daily_close: on("al-close"),
+                sources: { real: on("al-src-real"), watch: on("al-src-watch"), virtual: on("al-src-virtual") },
+                channels: { web: on("al-ch-web"), discord: on("al-ch-discord") },
+            });
+            await loadStockAlerts(view);
+        }
         // 로그인: 각자 자기 토스 키로 로그인합니다. 세션은 HttpOnly 쿠키라 화면 코드에서는 읽을 수 없습니다.
         let accountUser = null, authMeta = {};
         const KEY_GUIDE = `<details style="margin:10px 0"><summary>토스증권 API 키 만드는 법</summary><ol style="font-size:13px;line-height:1.7;margin:6px 0">
@@ -756,10 +804,12 @@
             document.getElementById("account-body").innerHTML = `${accountBar(accountUser)}<h3>토스증권 계좌 연결</h3>${KEY_GUIDE}
                 <div class="order-form"><input id="key-client-id" placeholder="client_id" aria-label="client_id" autocomplete="off" style="width:240px"><input id="key-client-secret" type="password" placeholder="client_secret" aria-label="client_secret" autocomplete="off" style="width:240px"><button type="button" data-action="key-save">연결</button></div>
                 <div id="auth-message"></div>
+                ${ALERT_BLOCK}
                 <h3>관심 종목 현황 <span class="code">계좌를 연결하지 않아도 관심 종목은 볼 수 있습니다</span></h3>
                 <div class="form-row" style="margin-bottom:4px"><input id="watch-symbol" placeholder="관심 종목 이름 또는 코드 (삼성전자, NVDA)" aria-label="관심 종목 이름 또는 코드" autocomplete="off" data-search="watch" style="width:260px"><button type="button" data-action="watch-add">관심 종목 추가</button></div><div class="search-results" id="watch-search"></div>
                 <div id="stock-status"></div>`;
             loadStockStatus();
+            loadStockAlerts();
         }
         async function loadAccount() {
             const body = document.getElementById("account-body"), request = ++accountRequest;
@@ -911,6 +961,8 @@
                         price: document.getElementById("order-type").value === "LIMIT" && price ? Number(price) : null,
                         price_currency: document.getElementById("order-price-currency").value,
                     }));
+                } else if (action === "alerts-save") {
+                    await saveStockAlerts();
                 } else if (action === "history") {
                     await loadOrderHistory();
                 } else if (action === "preview-cancel") {

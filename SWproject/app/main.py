@@ -6,6 +6,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from .api.account_routes import router as account_router
+from .api.alert_routes import router as alert_router
 from .api.insight_routes import daily_record_loop, intraday_recommend_loop
 from .api.insight_routes import router as insight_router
 from .api.routes import page_router, router
@@ -17,6 +18,7 @@ from .notify import install_error_handler
 from .redis_client import close_redis, redis
 from .sectors import sector_flow_loop
 from .toss_api import TossApiClient
+from .stock_alerts import stock_alert_loop
 from .stock_master import load_master
 from .users import set_shared_api
 
@@ -37,10 +39,11 @@ async def lifespan(app: FastAPI):
     record_task = asyncio.create_task(daily_record_loop(toss_api))  # 장 마감 뒤 추천을 하루 한 번 자동 기록
     live_task = asyncio.create_task(managed_live_loop(toss_api))  # 자동 운용 가상 포트폴리오 장중 5분마다 매매
     intraday_task = asyncio.create_task(intraday_recommend_loop(toss_api))  # 장중 30분마다 추천 새로 계산
+    alert_task = asyncio.create_task(stock_alert_loop(toss_api))  # 보유·관심·자동 운용 종목 소식 알림(30분마다 + 하루 두 번 정리)
     try:
         yield
     finally:
-        for task in (collector_task, sector_flow_task, master_task, record_task, live_task, intraday_task):
+        for task in (collector_task, sector_flow_task, master_task, record_task, live_task, intraday_task, alert_task):
             task.cancel()
             with suppress(asyncio.CancelledError):
                 await task
@@ -60,6 +63,7 @@ app.include_router(router)
 app.include_router(insight_router)
 app.include_router(account_router)
 app.include_router(virtual_router)
+app.include_router(alert_router)
 app.include_router(page_router)
 
 

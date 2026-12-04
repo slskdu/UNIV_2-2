@@ -73,6 +73,7 @@ class Settings(BaseSettings):
     notify_market_close: bool = True
     notify_trades: bool = True
     notify_errors: bool = True
+    notify_stock_alerts: bool = True  # 종목 소식 알림(app/stock_alerts.py). 사용자마다 화면에서 따로 켜고 끔
 
     model_config = SettingsConfigDict(
         env_file=".env",
