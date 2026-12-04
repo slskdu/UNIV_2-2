@@ -539,6 +539,63 @@ async def create_index_blend_shadows(username: str, market: str = "US", share: f
     return created
 
 
+PICKER_COUNT = 5
+
+
+async def create_picker_shadows(username: str, market: str, count: int = PICKER_COUNT, snapshot: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """규칙으로 고르기 그림자(12-05, 사용자 선택): 판단 모듈 원본마다 지금 평가액과 같은 돈으로, AI 추천 대신 규칙 순위
+    (app/picker.py — 국장 맞춘 근거 가중치, 미장 12개월 모멘텀) 상위 count종목을 같은 금액씩 사서 단순 방식으로 운용
+    (검증 ⑧과 같은 방식: 고점 대비 하락으로 팔고 판 돈으로 그날 순위 다음 종목을 삼). 순위는 장이 끝난 뒤 하루 한 번 새로 매김."""
+    from .picker import MARKET_PICKER, PICKERS, latest_snapshot
+
+    kind = MARKET_PICKER.get(market.upper())
+    if not kind:
+        raise ValueError("이 시장에는 규칙으로 고르기가 없습니다.")
+    snapshot = snapshot or await latest_snapshot(kind)
+    if not snapshot or len(snapshot.get("items") or []) < count:
+        raise ValueError("아직 규칙 순위 기록이 없습니다. 장이 끝나고 20분 뒤 서버가 만듭니다.")
+    items = await list_portfolios(username)
+    now = datetime.now(KST)
+    by_id = {item["id"]: item for item in items}
+    done = {((item.get("managed") or {}).get("ab") or {}).get("pair") for item in items
+            if ((item.get("managed") or {}).get("ab") or {}).get("role") == "picker"}
+    stocks = snapshot["items"][:count]
+    created = []
+    for item in items:
+        ab = (item.get("managed") or {}).get("ab") or {}
+        # 규칙 순위는 추천 방식(통합·AI·테마)과 상관없이 같으므로 시장마다 하나, '통합' 원본과 짝지음
+        if item["market"] != market.upper() or ab.get("role") != "decision" or item.get("source") != "all" or item["id"] in done:
+            continue
+        ledger = await get_json(ledger_key(username, item["id"]))
+        if not ledger or ledger.get("run_id") != item["managed"].get("run_id"):
+            continue
+        value = round(ledger_value(ledger), 2)
+        peers = {item["id"]: value}
+        twin = by_id.get(ab.get("pair"))
+        if twin and (twin_ledger := await get_json(ledger_key(username, twin["id"]))):
+            peers[twin["id"]] = round(ledger_value(twin_ledger), 2)
+        capital_krw = round(item.get("capital_krw", 0) * value / item["capital"]) if item.get("capital") else None
+        created.append({
+            "id": uuid.uuid4().hex[:12], "market": item["market"], "currency": item["currency"], "source": "ai",
+            "name": clean_name(f"{'국장' if item['market'] == 'KR' else '미장'} 규칙으로 고르기 · {PICKERS[kind]['short']} {count}종목"),
+            "created_at": now.strftime("%Y-%m-%d %H:%M"), "created_date": now.date().isoformat(), "end_date": item["end_date"],
+            "capital_krw": capital_krw, "capital": value, "fx_at_create": item.get("fx_at_create"),
+            "recommended_at": snapshot.get("generated_at"), "group": None,
+            "picks": [{"symbol": stock["symbol"], "name": stock["name"], "theme": stock.get("theme", ""), "weight": round(1 / count, 6)} for stock in stocks],
+            "rules": {"sizing": "equal", "filtered": False, "auto_sell": True, "trail": TRAIL_DROP, "weak_market": False, "invest_fraction": 1.0},
+            "excluded": [], "requested_count": count, "open_ended": True,
+            "managed": {"rotate": False, "strategy": "simple", "picker": kind, "since": now.date().isoformat(), "run_id": uuid.uuid4().hex[:12],
+                        "ab": {"date": now.strftime("%Y-%m-%d %H:%M"), "value": value, "pair": item["id"], "role": "picker", "peers": peers,
+                               "original_source": item["source"]}},
+        })
+    if not created:
+        return []
+    if len(items) + len(created) > MAX_PORTFOLIOS:
+        raise ValueError(f"가상 포트폴리오는 {MAX_PORTFOLIOS}개까지입니다.")
+    await redis.set(_key(username), json.dumps(items + created, ensure_ascii=False))
+    return created
+
+
 ROTATION_EVERY, ROTATION_COUNT = 63, 10
 
 
@@ -741,7 +798,8 @@ def evaluate(portfolio: dict[str, Any], prices: dict[str, list[dict[str, Any]]],
 # --- 세 방식 비교 요약(12-03, 성과 발표용) ------------------------------------------------------
 METHOD_LABELS = {"decision": "판단 모듈(60일선 약세장)", "simple": "단순 방식", "shadow": "판단 모듈(하락 추세 약세장)",
                  "blend": f"S&P {round(BLEND_SHADOW_SHARE * 100)}% + 단순 {BLEND_SHADOW_COUNT}종목",
-                 "rotation": f"석 달({ROTATION_EVERY}거래일)마다 {ROTATION_COUNT}종목 통째 교체", "index": "지수 그대로 보유"}
+                 "rotation": f"석 달({ROTATION_EVERY}거래일)마다 {ROTATION_COUNT}종목 통째 교체",
+                 "picker": f"규칙으로 고르기 {PICKER_COUNT}종목(국장 맞춘 근거 가중치 · 미장 12개월 모멘텀)", "index": "지수 그대로 보유"}
 
 
 def _closed_before(market: str, day: str, since: str) -> bool:
@@ -797,7 +855,7 @@ def method_summary(items: list[dict[str, Any]]) -> dict[str, Any]:
             rows += [{"key": "decision", "block": "weak", **_since_stats(item, shadow_ab["date"], shadow_ab["value"])},
                      {"key": "shadow", "block": "weak", **_since_stats(shadow, shadow_ab["date"], shadow_ab["value"])},
                      {"key": "index", "block": "weak", "since": shadow_ab["date"], "return": _index_since(item, shadow_ab["date"])}]
-        for shadow_role, block in (("index_blend", "blend"), ("rotation", "rotation")):
+        for shadow_role, block in (("index_blend", "blend"), ("rotation", "rotation"), ("picker", "picker")):
             other = next((candidate for candidate in items if role(candidate) == shadow_role and candidate["managed"]["ab"].get("pair") == item["id"]), None)
             if not other:
                 continue
@@ -816,8 +874,8 @@ def method_summary(items: list[dict[str, Any]]) -> dict[str, Any]:
     totals = []
     for market in sorted({group["market"] for group in groups}):
         market_groups = [group for group in groups if group["market"] == market]
-        for block in ("ab", "weak", "blend", "rotation"):
-            for key in ("decision", "simple", "shadow", "blend", "rotation"):
+        for block in ("ab", "weak", "blend", "rotation", "picker"):
+            for key in ("decision", "simple", "shadow", "blend", "rotation", "picker"):
                 picked = [row for group in market_groups for row in group["rows"] if row["key"] == key and row["block"] == block]
                 if not picked or len(picked) != len(market_groups) or any(row.get("value") is None for row in picked):
                     continue

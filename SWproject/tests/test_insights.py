@@ -2505,3 +2505,81 @@ class ImproveStudyTest(unittest.TestCase):
         self.assertEqual(weak, {"weak_ma60", "weak_ma60_falling", "weak_breadth40", "weak_breadth50", "weak_breadth40+ma60"})
         self.assertIsNotNone(result["breadth_now"])
 
+
+class PickerShadowTest(unittest.TestCase):
+    """규칙으로 고르기 그림자(12-05): 국장 맞춘 근거 가중치·미장 12개월 모멘텀 순위와 그림자 만들기."""
+
+    @staticmethod
+    def _rows(closes: list[float], start: date = date(2025, 1, 1)) -> list[dict]:
+        rows, day = [], start
+        for close in closes:
+            while day.weekday() >= 5:
+                day += timedelta(days=1)
+            rows.append({"date": day.isoformat(), "close": close, "volume": 1000})
+            day += timedelta(days=1)
+        return rows
+
+    def test_mom12_rank_skips_last_month(self):
+        from app.picker import rank, score_symbol
+
+        steady = self._rows([100 + index * 0.2 for index in range(260)])
+        self.assertAlmostEqual(score_symbol("mom12", steady), steady[-22]["close"] / steady[-253]["close"] - 1)
+        # 최근 한 달만 급등한 종목은 12개월 모멘텀(최근 1달 제외)에서 앞서지 않음
+        spike = self._rows([100.0] * 238 + [100 * 1.05 ** index for index in range(1, 23)])
+        flat = self._rows([100.0] * 260)
+        self.assertLess(score_symbol("mom12", spike), score_symbol("mom12", steady))
+        ranked = rank("mom12", {"STEADY": steady, "SPIKE": spike, "FLAT": flat, "OLD": steady[:-1]}, steady[-1]["date"])
+        self.assertEqual([symbol for symbol, _ in ranked], ["STEADY", "SPIKE", "FLAT"])  # 그날 종가 없는 OLD는 빠짐
+        self.assertIsNone(score_symbol("mom12", steady[:200]))  # 1년치가 안 되면 순위에서 빠짐
+        self.assertIsNotNone(score_symbol("fitted", steady))
+
+    def test_make_snapshot_and_history_choice(self):
+        from app.managed import core_candidates
+        from app.managed_live import base_history
+        from app.picker import make_snapshot
+
+        snapshot = make_snapshot("mom12", [(f"S{i}", 0.3 - i / 100) for i in range(12)], [{"symbol": "S0", "name": "에스영", "sector": "반도체"}],
+                                 "2026-12-04", "2026-12-05 06:50")
+        self.assertEqual(len(snapshot["items"]), 10)
+        self.assertEqual((snapshot["items"][0]["name"], snapshot["items"][0]["theme"], snapshot["items"][0]["evidence"]), ("에스영", "반도체", 30.0))
+        self.assertEqual([symbol for symbol, _ in core_candidates(snapshot, "ai")][:3], ["S0", "S1", "S2"])  # 순위대로 삼
+        picker_entry = {"portfolio": {"managed": {"picker": "mom12"}}}
+        plain_entry = {"portfolio": {"managed": {}}}
+        self.assertEqual(base_history(picker_entry, ["rec"], {"mom12": [snapshot]}), [snapshot])
+        self.assertEqual(base_history(plain_entry, ["rec"], {"mom12": [snapshot]}), ["rec"])
+
+    def test_create_picker_shadows_one_per_market(self):
+        import asyncio
+        import json
+        from unittest import mock
+
+        from app import virtual
+        from app.picker import make_snapshot
+
+        fake = FakeRedis()
+
+        def original(id_: str, source: str, pair: str) -> dict:
+            return {"id": id_, "name": f"미장 {source}", "market": "US", "currency": "USD", "source": source, "created_date": "2026-11-15",
+                    "end_date": "2026-11-17", "capital": 7000.0, "managed": {"run_id": f"r{id_}", "ab": {"role": "decision", "pair": pair, "date": "2026-11-29 23:17", "value": 7000}}}
+
+        items = [original("aaaaaaaaaaaa", "all", "x"), original("bbbbbbbbbbbb", "ai", "y")]
+        fake.data[virtual._key("alice")] = json.dumps(items)
+        for item in items:
+            fake.data[virtual.ledger_key("alice", item["id"])] = json.dumps({"run_id": item["managed"]["run_id"], "cash": 7400.0, "held": {}})
+        snapshot = make_snapshot("mom12", [(f"S{i}", 1 - i / 100) for i in range(12)], [], "2026-12-04", "2026-12-05 06:50")
+
+        async def run():
+            with mock.patch.object(virtual, "redis", fake), \
+                    mock.patch.object(virtual, "get_json", new=mock.AsyncMock(side_effect=lambda key: json.loads(fake.data[key]) if key in fake.data else None)):
+                return (await virtual.create_picker_shadows("alice", "US", snapshot=snapshot),
+                        await virtual.create_picker_shadows("alice", "US", snapshot=snapshot))
+
+        created, again = asyncio.run(run())
+        self.assertEqual((len(created), again), (1, []))  # 통합 원본에만, 두 번 만들지 않음
+        shadow = created[0]
+        self.assertEqual([pick["symbol"] for pick in shadow["picks"]], ["S0", "S1", "S2", "S3", "S4"])
+        self.assertEqual((shadow["source"], shadow["requested_count"], shadow["capital"]), ("ai", 5, 7400.0))
+        self.assertEqual((shadow["managed"]["picker"], shadow["managed"]["strategy"], shadow["managed"]["ab"]["role"]), ("mom12", "simple", "picker"))
+        with self.assertRaises(ValueError):
+            asyncio.run(virtual.create_picker_shadows("alice", "US", snapshot={"items": []}))
+

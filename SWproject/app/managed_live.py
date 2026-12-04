@@ -198,6 +198,19 @@ async def load_entries(api: TossApiClient, now: datetime, histories: dict[str, l
     return entries
 
 
+async def picker_histories(entries: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """규칙으로 고르기 그림자(managed.picker)가 볼 규칙 순위 기록(app/picker.py)."""
+    from .picker import PICKERS, history_key
+
+    kinds = {(entry["portfolio"].get("managed") or {}).get("picker") for entry in entries} - {None}
+    return {kind: await get_json(history_key(kind, PICKERS[kind]["market"])) or [] for kind in kinds if kind in PICKERS}
+
+
+def base_history(entry: dict[str, Any], history: list[dict[str, Any]], pickers: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    kind = (entry["portfolio"].get("managed") or {}).get("picker")
+    return pickers.get(kind, []) if kind else history
+
+
 async def tick_market(api: TossApiClient, market: str, entries: list[dict[str, Any]], history: list[dict[str, Any]], now: datetime) -> int:
     """한 시장의 운용 중 포트폴리오를 장중 한 번 확인."""
     is_open, day = market_session(market, now)
@@ -205,8 +218,10 @@ async def tick_market(api: TossApiClient, market: str, entries: list[dict[str, A
         return 0
     now_text = now.strftime("%Y-%m-%d %H:%M")
     index_symbol = MARKET_GAUGES[market.upper()][0][0]
+    pickers = await picker_histories(entries)
     symbols = list(dict.fromkeys([symbol for entry in entries
-                                  for symbol in needed_symbols(entry["ledger"], entry["portfolio"], visible_history(entry["portfolio"], entry["ledger"], history, now_text), now_text)]
+                                  for symbol in needed_symbols(entry["ledger"], entry["portfolio"],
+                                                               visible_history(entry["portfolio"], entry["ledger"], base_history(entry, history, pickers), now_text), now_text)]
                                  + [order["symbol"] for entry in entries for order in (entry["ledger"].get("plan") or {}).get("orders", [])]
                                  + [index_symbol]))
     candles = await recent_candles(api, symbols, now.date().isoformat())
@@ -249,7 +264,7 @@ async def tick_market(api: TossApiClient, market: str, entries: list[dict[str, A
         before = len(entry["ledger"].get("trades") or [])
         # 정기 통째 교체 그림자: 교체할 때가 아니면 지난 교체 때까지의 추천만 봄
         due = rotation_due(portfolio, entry["ledger"], now_text)
-        entry_history = visible_history(portfolio, entry["ledger"], history, now_text)
+        entry_history = visible_history(portfolio, entry["ledger"], base_history(entry, history, pickers), now_text)
         used_before = entry["ledger"].get("used_snapshot")
         # 분할·병합 반영, 믿기 어려운 가격의 종목은 이번 확인에서 빼기
         entry["ledger"], suspicious = check_prices(entry["ledger"], candles, day, market, now_text)
@@ -327,8 +342,10 @@ async def plan_market(api: TossApiClient, market: str, entries: list[dict[str, A
     for_day = next_session_day(market, now.astimezone(zone), opens_at)
     now_text = now.strftime("%Y-%m-%d %H:%M")
 
-    def seen(entry: dict[str, Any]) -> list[dict[str, Any]]:  # 정기 통째 교체 그림자는 교체할 때가 아니면 지난 교체 때까지의 추천만
-        return visible_history(entry["portfolio"], entry["ledger"], history, now_text)
+    pickers = await picker_histories(entries)
+
+    def seen(entry: dict[str, Any]) -> list[dict[str, Any]]:  # 정기 통째 교체 그림자는 교체할 때가 아니면 지난 교체 때까지의 추천만, 규칙 그림자는 규칙 순위 기록
+        return visible_history(entry["portfolio"], entry["ledger"], base_history(entry, history, pickers), now_text)
 
     def latest_id(entry: dict[str, Any]) -> str | None:
         portfolio = entry["portfolio"]
@@ -433,6 +450,16 @@ async def run_once(api: TossApiClient, now: datetime | None = None) -> int:
         except Exception:
             logger.exception("close report failed: %s", market)
         await maybe_archive(api, market, now)
+        try:
+            from .picker import maybe_pick
+
+            is_open, _ = market_session(market, now)
+            last_day = price_day(market, now)
+            await maybe_pick(api, market, now, is_open, last_day, session_close(market.upper(), last_day))
+        except TossMaintenanceError:
+            pass
+        except Exception:
+            logger.exception("picker hook failed: %s", market)
     for market in ("kr", "us"):
         # 처음 한 번: 이미 쌓인 하루 추천 기록으로 종목별 판단 기록을 채움
         if await redis.set(f"stock:memory:backfilled:v1:{market}", now.strftime("%Y-%m-%d %H:%M"), nx=True):
