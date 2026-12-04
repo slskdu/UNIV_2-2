@@ -730,7 +730,7 @@
             } catch (error) { root.innerHTML = `<p class="error">종목 현황을 불러오지 못했습니다. (${escapeHtml(error.message)})</p>`; }
         }
         // 종목 소식 알림(app/stock_alerts.py): 보유·관심·자동 운용 종목의 새 기사(강한 호재·악재만)와 하루 두 번 정리.
-        const ALERT_BLOCK = `<h3>종목 소식 알림 <span class="code">고른 종목의 새 기사 중 강한 호재·악재를 30분마다 · 장 시작 전·장 마감 뒤 종목별 소식과 볼 점 정리</span></h3>
+        const ALERT_BLOCK = `<h3>종목 소식 알림 <span class="code">고른 종목의 새 기사 중 강한 호재·악재(30분마다) · 장 시작 전·장 마감 뒤 소식과 볼 점 · 장중 주가 급변동·매도 신호(5분마다)</span></h3>
                 <div id="stock-alerts"><p class="analysis-meta" style="text-align:left">알림 설정을 불러오는 중입니다.</p></div>`;
         const ALERT_TONE = { "호재": "pos", "악재": "neg" };
         function alertCheck(id, checked, label, title = "") {
@@ -740,6 +740,13 @@
             const market = { KR: "국장", US: "미장" }[item.market] || item.market;
             if (item.kind === "news") {
                 return `<div class="briefing-row"><span><span class="code">${escapeHtml(item.time)}</span> <span class="chip ${ALERT_TONE[item.tone] || ""}">${escapeHtml(item.label)} · ${escapeHtml(item.by)}</span> <strong>${escapeHtml(item.name)}</strong> <span class="code">${escapeHtml(market)}</span> <a href="${escapeHtml(item.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(item.title)}</a> <span class="code">${escapeHtml(item.publisher || "")} ${escapeHtml(item.published_at || "")}</span></span></div>`;
+            }
+            const links = (item.articles || []).length ? `<div class="code" style="margin-left:12px">${item.articles.map(article => `<a href="${escapeHtml(article.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(article.title)}</a>`).join(" · ")}</div>` : "";
+            if (item.kind === "move") {
+                return `<div class="briefing-row" style="display:block"><span class="code">${escapeHtml(item.time)}</span> <span class="chip ${item.change > 0 ? "pos" : "neg"}">급변동 ${(item.change * 100 >= 0 ? "+" : "") + (item.change * 100).toFixed(1)}%</span> <strong>${escapeHtml(item.name)}</strong> <span class="code">${escapeHtml(market)} · 지금 ${Number(item.price).toLocaleString("ko-KR")} · ${escapeHtml(item.index_text || "")}</span>${links}</div>`;
+            }
+            if (item.kind === "exit") {
+                return `<div class="briefing-row" style="display:block"><span class="code">${escapeHtml(item.time)}</span> <span class="chip neg">매도 신호</span> <strong>${escapeHtml(item.name)}</strong> <span class="code">${escapeHtml(market)} · ${escapeHtml(item.basis || "")}</span><div>${item.signals.map(signal => `${escapeHtml(signal.label)}: ${escapeHtml(signal.text)}`).join("<br>")}</div>${links}</div>`;
             }
             const what = item.kind === "daily_open" ? "장 시작 전 소식·볼 점" : "장 마감 소식 정리";
             const rows = item.items.map(row => `<li style="margin:6px 0"><strong>${escapeHtml(row.name)}</strong> <span class="code">${escapeHtml((row.sources || []).map(source => ({ real: "보유", watch: "관심", virtual: "자동 운용" })[source] || source).join("·"))} · ${escapeHtml(row.price || "")} · 기사 ${row.count}건(호재 ${row.positive}·악재 ${row.negative}) · ${escapeHtml(row.by)}</span> <span class="chip ${row.tone === "긍정" ? "pos" : row.tone === "부정" ? "neg" : ""}">${escapeHtml(row.tone)}</span><div>소식: ${escapeHtml(row.news)}</div>${row.outlook ? `<div>볼 점: ${escapeHtml(row.outlook)}</div>` : ""}${(row.articles || []).length ? `<div class="code">${row.articles.map(article => `<a href="${escapeHtml(article.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(article.title)}</a>`).join(" · ")}</div>` : ""}</li>`).join("");
@@ -757,7 +764,7 @@
                 root.innerHTML = `<div class="briefing-card">
                     <div class="chip-row">${alertCheck("al-enabled", s.enabled, "알림 켜기")}<span class="chip ${s.enabled ? "pos" : ""}">${s.enabled ? "켜짐" : "꺼짐"}</span></div>
                     <div class="chip-row" style="margin-top:6px"><span class="code">대상</span>${alertCheck("al-src-real", s.sources.real, "실제 계좌 보유", "토스 키가 연결돼 있어야 합니다")}${alertCheck("al-src-watch", s.sources.watch, "관심 종목")}${alertCheck("al-src-virtual", s.sources.virtual, "가상 자동 운용 보유", "자동 운용 포트폴리오가 지금 가진 종목(계속 보유하는 지수 ETF 제외)")}</div>
-                    <div class="chip-row" style="margin-top:6px"><span class="code">받을 알림</span>${alertCheck("al-realtime", s.realtime, "새 기사(강한 호재·악재, 30분마다)")}${alertCheck("al-open", s.daily_open, "장 시작 전 정리")}${alertCheck("al-close", s.daily_close, "장 마감 정리")}</div>
+                    <div class="chip-row" style="margin-top:6px"><span class="code">받을 알림</span>${alertCheck("al-realtime", s.realtime, "새 기사(강한 호재·악재, 30분마다)")}${alertCheck("al-open", s.daily_open, "장 시작 전 정리")}${alertCheck("al-close", s.daily_close, "장 마감 정리")}${alertCheck("al-price", s.price, "주가 급변동(전일 대비 ±5·8·12%)", "장중 5분마다 확인, 단계마다 한 번")}${alertCheck("al-exit", s.exit, "매도 신호(실제 보유·관심 종목)", "고점 대비 하락 등 매도 신호가 새로 생길 때")}</div>
                     <div class="chip-row" style="margin-top:6px"><span class="code">받는 곳</span>${alertCheck("al-ch-web", s.channels.web, "이 화면")}${alertCheck("al-ch-discord", s.channels.discord, view.discord_available ? "Discord" : "Discord(서버에 웹훅이 없어 보내지 않음)")}<button type="button" data-action="alerts-save">알림 설정 저장</button></div>
                     <div class="chip-row" style="margin-top:8px"><span class="code">대상 종목 ${view.targets.filter(target => target.active).length}개</span>${targets}</div>
                     ${view.notes.map(note => `<div class="code">${escapeHtml(note)}</div>`).join("")}
@@ -769,7 +776,7 @@
         async function saveStockAlerts() {
             const on = id => document.getElementById(id).checked;
             const view = await sendJson("/api/v1/alerts/settings", {
-                enabled: on("al-enabled"), realtime: on("al-realtime"), daily_open: on("al-open"), daily_close: on("al-close"),
+                enabled: on("al-enabled"), realtime: on("al-realtime"), daily_open: on("al-open"), daily_close: on("al-close"), price: on("al-price"), exit: on("al-exit"),
                 sources: { real: on("al-src-real"), watch: on("al-src-watch"), virtual: on("al-src-virtual") },
                 channels: { web: on("al-ch-web"), discord: on("al-ch-discord") },
             });

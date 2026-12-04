@@ -31,6 +31,8 @@ class AlertSettingsInput(BaseModel):
     realtime: bool = True
     daily_open: bool = True
     daily_close: bool = True
+    price: bool = True
+    exit: bool = True
 
 
 async def _view(username: str, settings: dict) -> dict:

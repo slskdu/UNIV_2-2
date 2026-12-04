@@ -60,6 +60,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "realtime": True,
     "daily_open": True,
     "daily_close": True,
+    "price": True,  # 주가 급변동(전일 종가 대비 ±5·8·12%를 처음 넘을 때)
+    "exit": True,  # 매도 신호가 새로 생길 때(실제 보유·관심 종목)
 }
 
 
@@ -108,12 +110,15 @@ def market_of(symbol: str, hint: str | None = None) -> str:
     return "KR" if re.fullmatch(r"\d{6}", symbol or "") else "US"
 
 
-def _add(targets: dict[str, dict[str, Any]], symbol: str, name: str, market: str, source: str) -> None:
+def _add(targets: dict[str, dict[str, Any]], symbol: str, name: str, market: str, source: str, **extra: Any) -> None:
     if not symbol:
         return
     entry = targets.setdefault(symbol, {"symbol": symbol, "name": name or symbol, "market": market, "sources": []})
     if source not in entry["sources"]:
         entry["sources"].append(source)
+    for key, value in extra.items():
+        if value is not None and key not in entry:
+            entry[key] = value  # 실제 보유 평균가(average_price), 관심 등록일(watch_since)
 
 
 async def virtual_holdings(username: str) -> list[dict[str, Any]]:
@@ -146,7 +151,8 @@ async def real_holdings(username: str) -> tuple[list[dict[str, Any]], str | None
     except Exception as error:
         logger.warning("alert holdings failed: %s %s", username, type(error).__name__)
         return [], "실제 계좌 보유 종목을 불러오지 못했습니다."
-    holdings = [{"symbol": item["symbol"], "name": item["name"], "market": item.get("market") or ""} for item in items if item.get("symbol")]
+    holdings = [{"symbol": item["symbol"], "name": item["name"], "market": item.get("market") or "", "average_price": item.get("average_price")}
+                for item in items if item.get("symbol")]
     await set_json(HOLDINGS_KEY.format(username=username), holdings, HOLDINGS_TTL)
     return holdings, None
 
@@ -161,10 +167,10 @@ async def collect_targets(username: str, settings: dict[str, Any]) -> tuple[list
         if note:
             notes.append(note)
         for item in holdings:
-            _add(targets, item["symbol"], item["name"], market_of(item["symbol"], item.get("market")), "real")
+            _add(targets, item["symbol"], item["name"], market_of(item["symbol"], item.get("market")), "real", average_price=item.get("average_price"))
     if sources["watch"]:
         for item in await get_watchlist(username):
-            _add(targets, item["symbol"], item.get("name", ""), market_of(item["symbol"]), "watch")
+            _add(targets, item["symbol"], item.get("name", ""), market_of(item["symbol"]), "watch", watch_since=item.get("added_at"))
     if sources["virtual"]:
         for item in await virtual_holdings(username):
             _add(targets, item["symbol"], item["name"], market_of(item["symbol"], item.get("market")), "virtual")
@@ -499,8 +505,159 @@ async def daily_once(api: Any, now: datetime, users: list[tuple[str, dict[str, A
     return sent
 
 
+# --- 주가 급변동·매도 신호(장중 5분마다) ------------------------------------------------------
+
+MOVE_LEVELS = (0.05, 0.08, 0.12)
+MOVE_KEY = "alerts:move:v1:{username}:{market}:{day}"
+EXIT_KEY = "alerts:exit:v1:{username}"
+
+
+def day_change(rows: list[dict[str, Any]], day: str) -> tuple[float, float] | None:
+    """(오늘 지금 가격, 전일 종가 대비 변화율). 오늘 봉이 없으면 None."""
+    rows = [row for row in rows if row.get("close")]
+    if len(rows) < 2 or rows[-1]["date"] != day or not rows[-2]["close"]:
+        return None
+    return rows[-1]["close"], rows[-1]["close"] / rows[-2]["close"] - 1
+
+
+def move_level(change: float) -> int:
+    """넘은 단계 수(0이면 아직 ±5% 안)."""
+    return sum(1 for level in MOVE_LEVELS if abs(change) >= level)
+
+
+def new_exit_signals(target: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """실제 보유(평균가)나 관심 종목(관심 등록일 종가)을 기준으로 본 매도 신호. 자동 운용만 가진 종목은 매매 알림이 따로 있어 제외."""
+    from .exit_signals import exit_signals
+
+    rows = [row for row in rows if row.get("close")]
+    if not rows:
+        return None
+    if target.get("average_price") and "real" in target["sources"]:
+        result = exit_signals(rows, target["average_price"], None)
+        basis = f"평균 매입가 {target['average_price']:,.2f}"
+    elif target.get("watch_since") and "watch" in target["sources"]:
+        since = [row for row in rows if row["date"] >= target["watch_since"]]
+        if not since:
+            return None
+        result = exit_signals(rows, since[0]["close"], since[0]["date"])
+        basis = f"관심 등록({since[0]['date']}) 종가 {since[0]['close']:,.2f}"
+    else:
+        return None
+    sells = [signal for signal in result.get("signals", []) if signal.get("level") == "sell"]
+    return {"signals": sells, "basis": basis} if sells else None
+
+
+def move_message(items: list[dict[str, Any]], sources: dict[str, list[str]]) -> str:
+    lines = ["⚡ **주가 급변동·매도 신호**"]
+    for item in items:
+        tags = "·".join(SOURCE_LABELS[source] for source in sources.get(item["symbol"], []))
+        head = f"**{item['name']}** ({MARKET_LABELS.get(item['market'], item['market'])}{' · ' + tags if tags else ''})"
+        if item["kind"] == "move":
+            mark = "📈" if item["change"] > 0 else "📉"
+            lines.append(f"{mark} {head} 전일 대비 {item['change'] * 100:+.1f}% (지금 {item['price']:,.2f}) · {item['index_text']}")
+        else:
+            lines.append(f"🚨 {head} 매도 신호: " + " / ".join(f"{signal['label']} — {signal['text']}" for signal in item["signals"]) + f" ({item['basis']})")
+        for article in item.get("articles", []):
+            lines.append(f"   └ {article['title']} <{article['url']}>")
+    return "\n".join(lines)
+
+
+def index_text(market: str, change: float | None, stock_change: float) -> str:
+    name = "코스피" if market == "KR" else "S&P 500(SPY)"
+    if change is None:
+        return f"{name} 정보 없음"
+    gap = stock_change - change
+    note = "시장 전체가 함께 움직임" if abs(change) >= abs(stock_change) * 0.6 else "종목만 크게 움직임"
+    return f"{name} {change * 100:+.1f}% → {note}(차이 {gap * 100:+.1f}%p)"
+
+
+async def recent_titles(stock: dict[str, Any], count: int = 2) -> list[dict[str, str]]:
+    try:
+        articles = await fetch_news(stock, 6)
+        from .translator import attach_korean_titles
+
+        articles = await attach_korean_titles(articles[:count])
+    except Exception:
+        logger.warning("move news failed: %s", stock["symbol"])
+        return []
+    return [{"title": article.get("title_ko") or article["title"], "url": article["url"]} for article in articles[:count]]
+
+
+async def price_once(api: Any, now: datetime, users: list[tuple[str, dict[str, Any]]] | None = None) -> int:
+    """장이 열린 시장의 대상 종목 지금 가격을 보고 급변동·새 매도 신호를 알립니다. 보낸 알림 수."""
+    from .briefing import MARKET_GAUGES
+    from .managed_live import market_session, recent_candles
+
+    users = users if users is not None else await alert_users()
+    users = [(username, settings) for username, settings in users if settings["price"] or settings["exit"]]
+    sent = 0
+    for market in ("KR", "US"):
+        is_open, day = market_session(market, now)
+        if not is_open or not users:
+            continue
+        per_user: dict[str, list[dict[str, Any]]] = {}
+        stocks: dict[str, dict[str, Any]] = {}
+        for username, settings in users:
+            targets = [target for target in (await collect_targets(username, settings))[0] if target["market"] == market]
+            per_user[username] = targets
+            for target in targets:
+                stocks.setdefault(target["symbol"], target)
+        if not stocks:
+            continue
+        index_symbol = MARKET_GAUGES[market][0][0]
+        candles = await recent_candles(api, [*stocks, index_symbol], now.date().isoformat())
+        index_move = day_change(candles.get(index_symbol, []), day)
+        news_cache: dict[str, list[dict[str, str]]] = {}
+        for username, settings in users:
+            move_key = MOVE_KEY.format(username=username, market=market, day=day)
+            moved = await get_json(move_key) or {}
+            exits = await get_json(EXIT_KEY.format(username=username)) or {}
+            items = []
+            for target in per_user[username]:
+                rows = candles.get(target["symbol"], [])
+                now_move = day_change(rows, day)
+                if settings["price"] and now_move:
+                    price, change = now_move
+                    level, side = move_level(change), "up" if change > 0 else "down"
+                    state = moved.setdefault(target["symbol"], {"up": 0, "down": 0})
+                    if level > state[side]:
+                        state[side] = level
+                        items.append({"kind": "move", "symbol": target["symbol"], "name": target["name"], "market": market, "price": price,
+                                      "change": round(change, 4), "level": MOVE_LEVELS[level - 1],
+                                      "index_change": round(index_move[1], 4) if index_move else None,
+                                      "index_text": index_text(market, index_move[1] if index_move else None, change)})
+                if settings["exit"]:
+                    found = new_exit_signals(target, rows)
+                    keys = sorted(signal["key"] for signal in found["signals"]) if found else []
+                    old = exits.get(target["symbol"], [])
+                    if found and any(key not in old for key in keys):
+                        items.append({"kind": "exit", "symbol": target["symbol"], "name": target["name"], "market": market,
+                                      "signals": [{"key": signal["key"], "label": signal["label"], "text": signal["text"]} for signal in found["signals"]],
+                                      "basis": found["basis"]})
+                    if keys:
+                        exits[target["symbol"]] = keys
+                    else:
+                        exits.pop(target["symbol"], None)
+            await set_json(move_key, moved, 2 * 24 * 3600)
+            await set_json(EXIT_KEY.format(username=username), exits, 30 * 24 * 3600)
+            if not items:
+                continue
+            for item in items:
+                if item["symbol"] not in news_cache:
+                    news_cache[item["symbol"]] = await recent_titles(stocks[item["symbol"]])
+                item["articles"] = news_cache[item["symbol"]]
+                item["time"] = now.strftime("%Y-%m-%d %H:%M")
+            sent += len(items)
+            mine = {target["symbol"]: target["sources"] for target in per_user[username]}
+            if settings["channels"]["web"]:
+                await push_feed(username, [{**item, "sources": mine.get(item["symbol"], [])} for item in items])
+            if settings["channels"]["discord"]:
+                await notify.send(content=move_message(items, mine), kind="alerts")
+    return sent
+
+
 async def stock_alert_loop(api: Any) -> None:
-    """5분마다: 실시간 확인은 30분에 한 번, 하루 정리는 보낼 때가 되면."""
+    """5분마다: 주가 급변동·매도 신호(장중), 새 기사 확인은 30분에 한 번, 하루 정리는 보낼 때가 되면."""
     while True:
         now = datetime.now(KST)
         try:
@@ -511,6 +668,9 @@ async def stock_alert_loop(api: Any) -> None:
                     if sent:
                         logger.info("stock alerts sent: %d", sent)
                 await daily_once(api, now, users)
+                moved = await price_once(api, now, users)
+                if moved:
+                    logger.info("stock move alerts sent: %d", moved)
         except Exception:
             logger.exception("stock alert tick failed")
         await asyncio.sleep(LOOP_SECONDS)
