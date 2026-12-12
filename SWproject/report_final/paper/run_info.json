@@ -4,7 +4,7 @@
   "window_days": 250,
   "step_days": 21,
   "settings_override": {},
-  "commit": "17dc9d6e",
+  "commit": "02005e1a",
   "KR": {
     "windows": 48,
     "skipped_windows": 0,
@@ -21,7 +21,7 @@
       "373220",
       "402340"
     ],
-    "seconds": 43.3,
+    "seconds": 44.3,
     "index_name": "코스피"
   },
   "US": {
@@ -39,7 +39,7 @@
       "NU",
       "SHEL"
     ],
-    "seconds": 33.2,
+    "seconds": 35.0,
     "index_name": "S&P 500 (SPY ETF)"
   },
   "splits": {
@@ -62,5 +62,5 @@
       "test_count": 13
     }
   },
-  "total_seconds": 81.1
+  "total_seconds": 83.8
 }

@@ -463,6 +463,25 @@ def table1_rows(md: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return rows
 
 
+TABLE2 = {"KR": ("decision", "decision_thesis", "simple", "quarterly10", "index"), "US": ("decision", "simple", "top10_idx50", "index")}
+
+
+def table2_rows(splits: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """논문 표 2: 앞 3년·뒤 2년 방식별 1년 수익 중앙값과 지수보다 나은 비율(국장은 근거 약화 매도 켠 판단 모듈 포함)."""
+    rows = []
+    for market, split in splits.items():
+        train = {row["key"]: row for row in split.get("train", [])}
+        test = {row["key"]: row for row in split.get("test", [])}
+        for key in TABLE2.get(market, ()):
+            if key not in train or key not in test:
+                continue
+            rows.append({"market": TABLE1_MARKET[market], "key": key, "label": train[key]["label"], "split": split["split"],
+                         "train_count": split["train_count"], "test_count": split["test_count"],
+                         "train_median": train[key]["median"], "train_beat": train[key]["beat_index"],
+                         "test_median": test[key]["median"], "test_beat": test[key]["beat_index"]})
+    return rows
+
+
 def boxplot(runs: dict[str, dict[str, Any]], cost_key: str, path: str, title: str) -> None:
     import matplotlib
 
@@ -601,6 +620,16 @@ def main(folder: str) -> None:
         text.append(f"| {row['market']} | {row['label']} | {_pct(row['median_zero'])} | {_pct(row['median_base'])} | {beat} | "
                     f"{_pct(row['median_drawdown'])} | {p} |")
     text += ["", "지수보다 나은 비율·최대 낙폭·p값은 비용 반영 기준. p값: 초과수익 평균 > 0 한쪽 검정(블록 부트스트랩).", ""]
+    table2 = table2_rows(splits)
+    write_csv(os.path.join(folder, "table2.csv"), table2)
+    text += ["## 표 2. 앞 3년 / 뒤 2년 나눠 본 결과(기본 비용, 1년 수익 중앙값과 지수보다 나은 비율)", "",
+             "| 시장 | 방식 | 앞 3년 중앙값 | 앞 3년 나은 비율 | 뒤 2년 중앙값 | 뒤 2년 나은 비율 |", "|---|---|---|---|---|---|"]
+    for row in table2:
+        beat = lambda value: "-" if value is None else f"{value * 100:.0f}%"
+        text.append(f"| {row['market']} | {row['label']} | {_pct(row['train_median'])} | {beat(row['train_beat'])} | "
+                    f"{_pct(row['test_median'])} | {beat(row['test_beat'])} |")
+    text += ["", "앞 3년 = 1년 운용이 나눈 날 전에 끝난 출발, 뒤 2년 = 나눈 날 뒤에 시작한 출발(국장 24·12번, 미장 25·13번). "
+             "출발 수가 적어 p값은 쓰지 않음.", ""]
     for item in md:
         for key, label in (("base", "기본 비용"), ("zero", "비용 없음"), ("double", "기본 비용 2배"), ("flat03", "기존 왕복 0.3% 고정")):
             text += [f"## {names[item['market']]} — {label}", "", markdown_table(item["rows_by_cost"][key], names[item["market"]]), ""]

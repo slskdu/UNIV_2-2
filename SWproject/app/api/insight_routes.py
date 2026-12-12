@@ -47,6 +47,7 @@ ARTICLE_SUMMARY_FAILURE_TTL = 600
 TITLE_EXPLANATION_TTL = 24 * 60 * 60
 # AI 분류를 기다리는 동안의 규칙 기반 결과. 덧입히기가 서버 재시작 등으로 끊겨도 이 시간 뒤엔 새로 만듭니다.
 AI_PENDING_TTL = 180
+EMPTY_NEWS_TTL = 60  # 기사가 없을 때(검색 일시 중단 등) 캐시 시간
 _ai_upgrades: dict[str, asyncio.Task] = {}
 
 
@@ -66,7 +67,11 @@ async def staged_news_json(
             _start_upgrade(key, ttl, cached, upgrade)
         return cached
     result = await build_fast()
-    if not ai_enabled() or not result.get("articles"):
+    if not result.get("articles"):
+        # 기사가 하나도 없으면 짧게만 저장(12-12): Google 뉴스 429로 검색을 쉬는 동안의 빈 결과가 10분 내내 남지 않게.
+        await set_json(key, result, min(ttl, EMPTY_NEWS_TTL))
+        return result
+    if not ai_enabled():
         await set_json(key, result, ttl)
         return result
     result["ai_pending"] = True

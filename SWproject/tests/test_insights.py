@@ -531,6 +531,35 @@ class FastNewsTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(store["k"]["value"]["ai_pending"])
         self.assertEqual(store["k"]["ttl"], 600)
 
+    async def test_staged_news_caches_empty_result_briefly(self):
+        from unittest import mock
+
+        from app.api import insight_routes
+
+        store = {}
+
+        async def get_json(key):
+            return store.get(key)
+
+        async def set_json(key, value, ttl):
+            store[key] = {"value": value, "ttl": ttl}
+
+        async def build_fast():
+            return {"found": True, "articles": []}
+
+        async def upgrade(result):
+            raise AssertionError("기사가 없으면 AI 분류를 하지 않음")
+
+        for enabled in (True, False):
+            store.clear()
+            with mock.patch.object(insight_routes, "get_json", new=get_json), \
+                    mock.patch.object(insight_routes, "set_json", new=set_json), \
+                    mock.patch.object(insight_routes, "ai_enabled", return_value=enabled):
+                result = await insight_routes.staged_news_json("k", 600, build_fast, upgrade)
+            self.assertEqual(result["articles"], [])
+            self.assertEqual(store["k"]["ttl"], insight_routes.EMPTY_NEWS_TTL)
+            self.assertNotIn("k", insight_routes._ai_upgrades)
+
 if __name__ == "__main__":
     unittest.main()
 
