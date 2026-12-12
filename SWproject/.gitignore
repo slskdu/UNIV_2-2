@@ -28,3 +28,5 @@ __pycache__/
 *.crt
 # 매일 판단 재료 기록(app/archive.py, 로컬 실행 시)
 archive/
+# 학술대회 검증용 과거 일봉 덤프(토스 시세, 저장소에 올리지 않음)
+report_final/paper/data/

@@ -1,0 +1,66 @@
+{
+  "seed": 7,
+  "p_reps": 5000,
+  "window_days": 250,
+  "step_days": 21,
+  "settings_override": {},
+  "commit": "17dc9d6e",
+  "KR": {
+    "windows": 48,
+    "skipped_windows": 0,
+    "first_day": "2021-11-11",
+    "last_day": "2026-12-11",
+    "universe": 60,
+    "used": 60,
+    "dropped": [],
+    "partial_history": [
+      "089860",
+      "259960",
+      "278470",
+      "329180",
+      "373220",
+      "402340"
+    ],
+    "seconds": 43.3,
+    "index_name": "코스피"
+  },
+  "US": {
+    "windows": 50,
+    "skipped_windows": 0,
+    "first_day": "2021-11-04",
+    "last_day": "2026-12-11",
+    "universe": 60,
+    "used": 59,
+    "dropped": [
+      "SPCX"
+    ],
+    "partial_history": [
+      "GEV",
+      "NU",
+      "SHEL"
+    ],
+    "seconds": 33.2,
+    "index_name": "S&P 500 (SPY ETF)"
+  },
+  "splits": {
+    "KR": {
+      "split": "2024-11-28",
+      "train_count": 24,
+      "test_count": 12,
+      "thesis_choice": {
+        "chosen_in_train": "decision_thesis",
+        "train_median_off": 0.03335418215000008,
+        "train_median_on": 0.05628351595000003,
+        "test_median_off": 0.7581855899000001,
+        "test_median_on": 0.69466138455,
+        "holds_in_test": false
+      }
+    },
+    "US": {
+      "split": "2024-11-25",
+      "train_count": 25,
+      "test_count": 13
+    }
+  },
+  "total_seconds": 81.1
+}

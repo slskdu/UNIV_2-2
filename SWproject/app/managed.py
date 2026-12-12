@@ -376,18 +376,19 @@ def replay_book(portfolio: dict[str, Any], prices: dict[str, list[dict[str, Any]
                 snapshots: list[dict[str, Any]], end: str, cost: float, trail: float, arm: float, rotate: bool = False,
                 decide: bool | str = False, reviews: dict[str, dict[str, dict[str, str]]] | None = None,
                 rules: frozenset[str] | None = None, min_score: float | None = None, gap: bool = False,
-                ctx_options: dict[str, Any] | None = None) -> Book | dict[str, Any]:
+                ctx_options: dict[str, Any] | None = None, book_factory: Any = None) -> Book | dict[str, Any]:
     """만든 날 다음 거래일부터 end까지 일봉으로 다시 계산(시가에 사고, 종가에 매도 판단).
     decide=True면 판단 모듈(app/decision.py)로 살 종목을 거르고 매도 기준 전체를 봅니다(시장 약세·추천 근거·위험 지정 등).
     rules·min_score: 검증(app/validation.py)에서 규칙을 하나씩 끄거나 기준값을 바꿔 볼 때. gap=True면 시가가 전날 종가보다
     +GAP_LIMIT 넘게 높게 시작한 종목은 그날 사지 않습니다(예약 주문과 같은 규칙).
-    prices에 없는 종목을 사야 하면 {"missing": [...]}를 돌려줍니다(받아서 다시 부르면 됨)."""
+    prices에 없는 종목을 사야 하면 {"missing": [...]}를 돌려줍니다(받아서 다시 부르면 됨).
+    book_factory: 비용을 다르게 매기는 장부(논문 검증 app/paper_study.py의 CostBook). 없으면 보통 장부(Book)."""
     created, market = portfolio["created_date"], portfolio["market"]
     if rules is None:  # 실제 운용과 같은 규칙(시장별로 끈 규칙 빼고)
         from .decision import live_rules
 
         rules = live_rules(market)
-    book = Book(portfolio, cost, trail, arm, rotate)
+    book = (book_factory or Book)(portfolio, cost, trail, arm, rotate)
     bars = {symbol: {row["date"]: row for row in rows} for symbol, rows in prices.items()}
     previous_close = {symbol: {rows[position]["date"]: rows[position - 1]["close"] for position in range(1, len(rows))}
                       for symbol, rows in prices.items()} if gap else {}

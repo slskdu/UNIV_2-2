@@ -384,6 +384,43 @@ CI_REPS = 1000
 CI_LEVEL = 0.9
 
 
+def _block_resample(values: list[float], block: int, rng: Any) -> list[float]:
+    """순환 블록 부트스트랩 한 번: 이어진 block개씩 묶어 원래 개수만큼 다시 뽑음."""
+    count = len(values)
+    block = max(1, min(block, count))
+    sample: list[float] = []
+    while len(sample) < count:
+        start = rng.randrange(count)
+        sample.extend(values[(start + offset) % count] for offset in range(block))
+    return sample[:count]
+
+
+def block_bootstrap_p(diffs: list[float], block: int, reps: int = 5000, seed: int = 7) -> float | None:
+    """'평균 차이 > 0' 한쪽 검정 p값(12-12, 논문용): 차이를 평균 0으로 옮긴(귀무가설) 뒤 같은 블록 부트스트랩으로 다시 뽑아
+    원래 평균 이상이 나온 비율. (+1)/(reps+1)로 0이 나오지 않게 함."""
+    import random
+
+    count = len(diffs)
+    if count < 4:
+        return None
+    observed = sum(diffs) / count
+    centered = [value - observed for value in diffs]
+    rng = random.Random(seed)
+    hits = sum(1 for _ in range(reps) if sum(_block_resample(centered, block, rng)) / count >= observed)
+    return (hits + 1) / (reps + 1)
+
+
+def holm(pvalues: list[float | None]) -> list[float | None]:
+    """Holm 보정(여러 방식을 함께 검정할 때): 작은 p부터 (남은 개수)를 곱하고 앞 값보다 작아지지 않게."""
+    known = sorted((value, position) for position, value in enumerate(pvalues) if value is not None)
+    adjusted: list[float | None] = [None] * len(pvalues)
+    running = 0.0
+    for rank, (value, position) in enumerate(known):
+        running = max(running, min(1.0, value * (len(known) - rank)))
+        adjusted[position] = running
+    return adjusted
+
+
 def block_bootstrap(diffs: list[float], block: int, reps: int = CI_REPS, seed: int = 7) -> dict[str, list[float]] | None:
     """출발일이 한 달씩 겹치는 1년 운용이라 결과끼리 서로 닮음 → 이어진 몇 개(block)씩 묶어 다시 뽑는 방식(순환 블록 부트스트랩)으로
     '나은 비율'과 '차이 중앙값'의 90% 구간을 구합니다. 구간이 넓으면(예: 30%~80%) 그 차이는 운일 수 있다는 뜻."""
@@ -393,14 +430,9 @@ def block_bootstrap(diffs: list[float], block: int, reps: int = CI_REPS, seed: i
     if count < 4:
         return None
     rng = random.Random(seed)
-    block = max(1, min(block, count))
     rates, medians = [], []
     for _ in range(reps):
-        sample: list[float] = []
-        while len(sample) < count:
-            start = rng.randrange(count)
-            sample.extend(diffs[(start + offset) % count] for offset in range(block))
-        sample = sample[:count]
+        sample = _block_resample(diffs, block, rng)
         rates.append(sum(1 for value in sample if value > 0.002) / count)
         medians.append(_median(sample))
     low, high = (1 - CI_LEVEL) / 2, 1 - (1 - CI_LEVEL) / 2
