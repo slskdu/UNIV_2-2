@@ -19,6 +19,7 @@ from .redis_client import close_redis, redis
 from .sectors import sector_flow_loop
 from .toss_api import TossApiClient
 from .stock_alerts import stock_alert_loop
+from .verify_report import verify_loop
 from .stock_master import load_master
 from .users import set_shared_api
 
@@ -40,10 +41,11 @@ async def lifespan(app: FastAPI):
     live_task = asyncio.create_task(managed_live_loop(toss_api))  # 자동 운용 가상 포트폴리오 장중 5분마다 매매
     intraday_task = asyncio.create_task(intraday_recommend_loop(toss_api))  # 장중 30분마다 추천 새로 계산
     alert_task = asyncio.create_task(stock_alert_loop(toss_api))  # 보유·관심·자동 운용 종목 소식 알림(30분마다 + 하루 두 번 정리)
+    verify_task = asyncio.create_task(verify_loop(toss_api))  # 자동 운용 검증 알림(이상 감지·주간 점검·20거래일 판정, Discord 멘션)
     try:
         yield
     finally:
-        for task in (collector_task, sector_flow_task, master_task, record_task, live_task, intraday_task, alert_task):
+        for task in (collector_task, sector_flow_task, master_task, record_task, live_task, intraday_task, alert_task, verify_task):
             task.cancel()
             with suppress(asyncio.CancelledError):
                 await task

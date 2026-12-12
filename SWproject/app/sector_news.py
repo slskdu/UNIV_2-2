@@ -1,11 +1,15 @@
 import asyncio
+import logging
 import re
+import time
 import xml.etree.ElementTree as ET
 from datetime import timedelta, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
+
+logger = logging.getLogger(__name__)
 
 GOOGLE_NEWS_RSS = "https://news.google.com/rss/search"
 KST = timezone(timedelta(hours=9))
@@ -103,17 +107,31 @@ async def search_news(
     days: int,
     edition: str = "kr",
 ) -> list[dict[str, Any]]:
-    """검색어 하나당 Google 뉴스 RSS 한 번(최대 100건)을 조회합니다."""
+    """검색어 하나당 Google 뉴스 RSS 한 번(최대 100건)을 조회합니다.
+
+    429(요청 과다)를 받으면 10분 동안은 검색하지 않고 빈 결과를 돌려줍니다(계속 두드리면 더 오래 막힘).
+    """
+    global _blocked_until
+    if time.monotonic() < _blocked_until:
+        return []
     settings = EDITIONS.get(edition, EDITIONS["kr"])
     try:
         response = await client.get(
             GOOGLE_NEWS_RSS,
             params={"q": f"{query} when:{days}d", **{key: settings[key] for key in ("hl", "gl", "ceid")}},
         )
+        if response.status_code == 429:
+            _blocked_until = time.monotonic() + RATE_LIMIT_PAUSE
+            logger.warning("Google News 429: %d초 쉼", RATE_LIMIT_PAUSE)
+            return []
         response.raise_for_status()
     except httpx.HTTPError:
         return []
     return parse_rss(response.text)
+
+
+RATE_LIMIT_PAUSE = 10 * 60
+_blocked_until = 0.0
 
 
 US_EXCHANGE_PREFIXES = {

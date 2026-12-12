@@ -36,7 +36,14 @@ SETTINGS_KEY = "alerts:settings:v1:{username}"
 FEED_KEY = "alerts:feed:v1:{username}"
 SEEN_KEY = "alerts:seen:v1:{symbol}"
 HOLDINGS_KEY = "alerts:holdings:v1:{username}"
-FEED_MAX = 200
+FEED_MAX = 1000  # 새 기사 알림이 하루 수십 건이라 200건이면 사흘 만에 밀려남(12-12)
+NEWS_CACHE_KEY = "alerts:news:v1:{symbol}"
+NEWS_CACHE_SECONDS = 20 * 60  # 실시간·하루 정리·급변동이 같은 종목 기사를 다시 검색하지 않게
+NEWS_CACHE_ARTICLES = 20
+SEARCH_PAUSE = 1.0  # 실시간 확인 때 종목 사이 쉬는 초(Google 뉴스 429 방지)
+COOLDOWN_KEY = "alerts:cool:v1:{symbol}:{tone}"
+COOLDOWN_SECONDS = 6 * 3600  # 같은 종목·같은 방향(강한 호재/악재)은 6시간에 한 번만
+MORE_TITLES = 5
 SEEN_MAX = 300
 SEEN_TTL = 7 * 24 * 3600
 HOLDINGS_TTL = 30 * 60
@@ -185,7 +192,14 @@ def drop_noise(articles: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 async def fetch_news(stock: dict[str, Any], max_articles: int) -> list[dict[str, Any]]:
-    return drop_noise(await collect_news(search_targets(stock), days=1, per_target=10, max_articles=max_articles))
+    """종목 기사(최근 1일). 20분 동안은 저장해 둔 결과를 다시 씀(빈 결과는 429일 수 있어 저장 안 함)."""
+    key = NEWS_CACHE_KEY.format(symbol=stock["symbol"])
+    cached = await get_json(key)
+    if cached is None:
+        cached = drop_noise(await collect_news(search_targets(stock), days=1, per_target=10, max_articles=NEWS_CACHE_ARTICLES))
+        if cached:
+            await set_json(key, cached, NEWS_CACHE_SECONDS)
+    return cached[:max_articles]
 
 
 def search_targets(stock: dict[str, Any]) -> list[dict[str, Any]]:
@@ -254,6 +268,30 @@ def is_important(article: dict[str, Any]) -> bool:
     return bool(article.get("tone_strong")) and article.get("tone") in (POSITIVE, NEGATIVE)
 
 
+def group_alerts(stock: dict[str, Any], articles: list[dict[str, Any]], now: datetime) -> list[dict[str, Any]]:
+    """같은 종목·같은 방향의 강한 기사는 한 알림으로: 가장 최근 기사 + 같은 소식 제목 몇 개."""
+    by_tone: dict[str, list[dict[str, Any]]] = {}
+    for article in sorted(articles, key=lambda item: item.get("published_ts", 0), reverse=True):
+        by_tone.setdefault(article.get("tone", ""), []).append(article)
+    items = []
+    for group in by_tone.values():
+        item = alert_item(stock, group[0], now)
+        item["more"] = [{"title": article.get("title_ko") or article["title"], "url": article["url"]} for article in group[1:1 + MORE_TITLES]]
+        item["more_count"] = len(group) - 1
+        items.append(item)
+    return items
+
+
+async def pass_cooldown(items: list[dict[str, Any]], now: datetime) -> list[dict[str, Any]]:
+    """같은 종목·같은 방향 알림을 6시간 안에 또 보냈으면 뺍니다(제목만 다른 같은 사건 반복 방지). 뺀 기사는 하루 정리에 들어감."""
+    kept = []
+    for item in items:
+        key = COOLDOWN_KEY.format(symbol=item["symbol"], tone=item["tone"])
+        if await redis.set(key, now.strftime("%Y-%m-%d %H:%M"), nx=True, ex=COOLDOWN_SECONDS):
+            kept.append(item)
+    return kept
+
+
 def alert_item(stock: dict[str, Any], article: dict[str, Any], now: datetime) -> dict[str, Any]:
     return {
         "kind": "news", "time": now.strftime("%Y-%m-%d %H:%M"), "market": stock["market"],
@@ -286,6 +324,8 @@ def news_message(items: list[dict[str, Any]], sources: dict[str, list[str]]) -> 
         tags = "·".join(SOURCE_LABELS[source] for source in sources.get(item["symbol"], []))
         lines.append(f"{mark} **{item['name']}** ({MARKET_LABELS.get(item['market'], item['market'])}{' · ' + tags if tags else ''}) "
                      f"{item['label']}({item['by']}) — {item['title']} <{item['url']}>")
+        if item.get("more_count"):
+            lines.append(f"   └ 같은 방향 소식 {item['more_count']}건 더: " + " / ".join(more["title"] for more in item.get("more", [])[:2]))
     return "\n".join(lines)
 
 
@@ -302,20 +342,22 @@ async def realtime_once(now: datetime, users: list[tuple[str, dict[str, Any]]] |
         per_user[username] = targets
         for target in targets:
             stocks.setdefault(target["symbol"], target)
-    semaphore = asyncio.Semaphore(3)
+    async def check(stock: dict[str, Any]) -> list[dict[str, Any]]:
+        try:
+            articles = await fetch_news(stock, 20)
+            fresh = await new_articles(stock["symbol"], articles, now)
+            labeled = await label_articles(fresh, stock["name"])
+        except Exception:
+            logger.exception("alert check failed: %s", stock["symbol"])
+            return []
+        return await pass_cooldown(group_alerts(stock, [article for article in labeled if is_important(article)], now), now)
 
-    async def check(stock: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
-        async with semaphore:
-            try:
-                articles = await fetch_news(stock, 20)
-                fresh = await new_articles(stock["symbol"], articles, now)
-                labeled = await label_articles(fresh, stock["name"])
-            except Exception:
-                logger.exception("alert check failed: %s", stock["symbol"])
-                return stock["symbol"], []
-        return stock["symbol"], [alert_item(stock, article, now) for article in labeled if is_important(article)]
-
-    found = dict(await asyncio.gather(*(check(stock) for stock in stocks.values())))
+    # 한 종목씩 차례로(동시에 여러 개 검색하면 Google 뉴스가 429로 막음)
+    found: dict[str, list[dict[str, Any]]] = {}
+    for index, stock in enumerate(stocks.values()):
+        if index and SEARCH_PAUSE:
+            await asyncio.sleep(SEARCH_PAUSE)
+        found[stock["symbol"]] = await check(stock)
     sent = 0
     for username, settings in users:
         mine = {target["symbol"]: target["sources"] for target in per_user[username]}
@@ -407,7 +449,7 @@ async def build_digest(api: Any, market: str, kind: str, stocks: list[dict[str, 
     from .managed_live import recent_candles
 
     candles = await recent_candles(api, [stock["symbol"] for stock in stocks], now.date().isoformat()) if api else {}
-    semaphore = asyncio.Semaphore(3)
+    semaphore = asyncio.Semaphore(1)  # Google 뉴스 429 방지(실시간 확인과 같은 기준)
 
     async def news_for(stock: dict[str, Any]) -> list[dict[str, Any]]:
         async with semaphore:

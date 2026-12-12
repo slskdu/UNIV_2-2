@@ -129,6 +129,78 @@ class RealtimeTest(unittest.TestCase):
         self.assertIn("어닝 서프라이즈", send.await_args.kwargs["content"])
         self.assertEqual(send.await_args.kwargs["kind"], "alerts")
 
+    def test_same_stock_same_tone_is_grouped_and_cooled_down(self):
+        fake = FakeRedis()
+        now = datetime(2026, 12, 12, 10, 0, tzinfo=KST)
+        targets = [{"symbol": "TSLA", "name": "테슬라", "market": "US", "sources": ["virtual"]}]
+        first = [_article("테슬라 오토파일럿 사망 소송", "u1", now.timestamp() - 60, "악재", True),
+                 _article("불타는 테슬라서 모자 숨져", "u2", now.timestamp(), "악재", True),
+                 _article("테슬라 로보택시 확대", "u3", now.timestamp(), "호재", True)]
+        later = [_article("테슬라 모델3 화재 유족 소송", "u4", now.timestamp() + 3600, "악재", True)]
+        batches = [first, later]
+        settings = sa.normalize_settings({"enabled": True})
+        send = mock.AsyncMock(return_value=True)
+
+        async def labeled(*_):
+            return batches.pop(0)
+
+        async def run():
+            with _patch_redis(fake), \
+                    mock.patch.object(sa, "collect_targets", new=mock.AsyncMock(return_value=(targets, []))), \
+                    mock.patch.object(sa, "fetch_news", new=mock.AsyncMock(return_value=[])), \
+                    mock.patch.object(sa, "new_articles", new=mock.AsyncMock(return_value=[])), \
+                    mock.patch.object(sa, "label_articles", new=labeled), \
+                    mock.patch.object(sa.notify, "send", new=send):
+                one = await sa.realtime_once(now, [("alice", settings)])
+                two = await sa.realtime_once(now, [("alice", settings)])  # 6시간 안의 같은 방향 → 안 보냄
+                return one, two, await sa.get_feed("alice")
+
+        one, two, feed = asyncio.run(run())
+        self.assertEqual((one, two), (2, 0))  # 악재 2건은 한 알림, 호재 1건
+        bad = next(item for item in feed if item["tone"] == "악재")
+        self.assertEqual(bad["title"], "불타는 테슬라서 모자 숨져")  # 가장 최근 기사가 대표
+        self.assertEqual(bad["more_count"], 1)
+        self.assertEqual(bad["more"][0]["url"], "u1")
+        send.assert_awaited_once()
+        self.assertIn("같은 방향 소식 1건 더", send.await_args.kwargs["content"])
+
+    def test_fetch_news_reuses_recent_result_but_not_empty(self):
+        fake = FakeRedis()
+        stock = {"symbol": "005930", "name": "삼성전자", "market": "KR"}
+        found = [_article(f"삼성전자 기사 {index}", f"u{index}", index) for index in range(25)]
+        collect = mock.AsyncMock(side_effect=[[], found])
+
+        async def run():
+            with _patch_redis(fake), mock.patch.object(sa, "collect_news", new=collect):
+                empty = await sa.fetch_news(stock, 20)   # 빈 결과(429일 수 있음)는 저장 안 함
+                full = await sa.fetch_news(stock, 20)
+                again = await sa.fetch_news(stock, 6)     # 저장한 결과 다시 씀
+                return empty, full, again
+
+        empty, full, again = asyncio.run(run())
+        self.assertEqual(empty, [])
+        self.assertEqual(len(full), 20)
+        self.assertEqual(len(again), 6)
+        self.assertEqual(collect.await_count, 2)
+
+    def test_google_news_429_pauses_searches(self):
+        from app import sector_news
+
+        class Response:
+            status_code = 429
+
+        client = mock.MagicMock()
+        client.get = mock.AsyncMock(return_value=Response())
+
+        async def run():
+            with mock.patch.object(sector_news, "_blocked_until", 0.0):
+                first = await sector_news.search_news(client, "삼성전자", 1)
+                second = await sector_news.search_news(client, "SK하이닉스", 1)
+                return first, second
+
+        self.assertEqual(asyncio.run(run()), ([], []))
+        self.assertEqual(client.get.await_count, 1)  # 429 뒤에는 쉬는 동안 검색하지 않음
+
     def test_feed_is_capped_and_newest_first(self):
         fake = FakeRedis()
 
@@ -136,7 +208,7 @@ class RealtimeTest(unittest.TestCase):
             with _patch_redis(fake):
                 await sa.push_feed("alice", [{"n": index} for index in range(sa.FEED_MAX)])
                 await sa.push_feed("alice", [{"n": "new1"}, {"n": "new2"}])
-                return await sa.get_feed("alice", limit=500)
+                return await sa.get_feed("alice", limit=5000)
 
         feed = asyncio.run(run())
         self.assertEqual(len(feed), sa.FEED_MAX)

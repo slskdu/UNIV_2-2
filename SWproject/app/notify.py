@@ -31,7 +31,13 @@ def enabled(kind: str = "") -> bool:
     if not settings.discord_webhook_url:
         return False
     return {"close": settings.notify_market_close, "trades": settings.notify_trades, "errors": settings.notify_errors,
-            "alerts": settings.notify_stock_alerts}.get(kind, True)
+            "alerts": settings.notify_stock_alerts, "verify": settings.notify_verify}.get(kind, True)
+
+
+def mention_id() -> str | None:
+    """멘션할 Discord 사용자 ID(숫자만). 없거나 잘못된 값이면 None(멘션 없이 보냄)."""
+    value = (get_settings().discord_mention_user_id or "").strip()
+    return value if value.isdigit() and 15 <= len(value) <= 21 else None
 
 
 def _clip(text: str, size: int) -> str:
@@ -56,11 +62,16 @@ def fit_embeds(embeds: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
-async def send(content: str = "", embeds: list[dict[str, Any]] | None = None, kind: str = "") -> bool:
-    """웹훅으로 보냅니다. 실패해도 예외를 내지 않습니다(알림이 매매를 막지 않게)."""
+async def send(content: str = "", embeds: list[dict[str, Any]] | None = None, kind: str = "", mention: bool = False) -> bool:
+    """웹훅으로 보냅니다. 실패해도 예외를 내지 않습니다(알림이 매매를 막지 않게).
+    mention=True면 DISCORD_MENTION_USER_ID 한 사람만 멘션(그 밖의 @everyone·역할 멘션은 막아 둠)."""
     if not enabled(kind):
         return False
     payload: dict[str, Any] = {"username": "시장분석 봇", "allowed_mentions": {"parse": []}}
+    user = mention_id() if mention else None
+    if user:
+        content = f"<@{user}> {content}"
+        payload["allowed_mentions"] = {"parse": [], "users": [user]}
     if content:
         payload["content"] = _clip(content, CONTENT_MAX)
     if embeds:

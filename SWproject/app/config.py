@@ -74,6 +74,9 @@ class Settings(BaseSettings):
     notify_trades: bool = True
     notify_errors: bool = True
     notify_stock_alerts: bool = True  # 종목 소식 알림(app/stock_alerts.py). 사용자마다 화면에서 따로 켜고 끔
+    notify_verify: bool = True  # 자동 운용 검증 알림(app/verify_report.py): 이상 감지·주간 점검·20거래일 판정
+    # 검증 알림에서 멘션할 Discord 사용자 ID(숫자, 개발자 모드 → 프로필 우클릭 → 사용자 ID 복사). 비우면 멘션 없이 보냄.
+    discord_mention_user_id: str = ""
 
     model_config = SettingsConfigDict(
         env_file=".env",

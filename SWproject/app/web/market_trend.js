@@ -739,7 +739,7 @@
         function alertFeedItem(item) {
             const market = { KR: "국장", US: "미장" }[item.market] || item.market;
             if (item.kind === "news") {
-                return `<div class="briefing-row"><span><span class="code">${escapeHtml(item.time)}</span> <span class="chip ${ALERT_TONE[item.tone] || ""}">${escapeHtml(item.label)} · ${escapeHtml(item.by)}</span> <strong>${escapeHtml(item.name)}</strong> <span class="code">${escapeHtml(market)}</span> <a href="${escapeHtml(item.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(item.title)}</a> <span class="code">${escapeHtml(item.publisher || "")} ${escapeHtml(item.published_at || "")}</span></span></div>`;
+                return `<div class="briefing-row"><span><span class="code">${escapeHtml(item.time)}</span> <span class="chip ${ALERT_TONE[item.tone] || ""}">${escapeHtml(item.label)} · ${escapeHtml(item.by)}</span> <strong>${escapeHtml(item.name)}</strong> <span class="code">${escapeHtml(market)}</span> <a href="${escapeHtml(item.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(item.title)}</a> <span class="code">${escapeHtml(item.publisher || "")} ${escapeHtml(item.published_at || "")}</span>${item.more_count ? ` <span class="code" title="${escapeHtml((item.more || []).map(more => more.title).join("\n"))}">· 같은 방향 소식 ${item.more_count}건 더</span>` : ""}</span></div>`;
             }
             const links = (item.articles || []).length ? `<div class="code" style="margin-left:12px">${item.articles.map(article => `<a href="${escapeHtml(article.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(article.title)}</a>`).join(" · ")}</div>` : "";
             if (item.kind === "move") {
