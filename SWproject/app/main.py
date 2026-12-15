@@ -24,6 +24,9 @@ from .stock_master import load_master
 from .users import set_shared_api
 
 logging.basicConfig(level=logging.INFO)
+# httpx는 요청마다 전체 주소를 INFO로 남깁니다: Discord 웹후크 주소(비밀값)가 로그에 찍히지 않게 경고 이상만(12-15)
+for _noisy in ("httpx", "httpcore"):
+    logging.getLogger(_noisy).setLevel(logging.WARNING)
 settings = get_settings()
 install_error_handler()  # 서버 오류를 Discord로(DISCORD_WEBHOOK_URL이 있을 때만, 같은 내용은 1시간에 한 번)
 
