@@ -108,6 +108,40 @@ class AnomalyTest(unittest.TestCase):
         self.assertEqual(first, ["A", "B"])
         self.assertEqual(second, ["C"])
 
+    def test_shadow_same_once_then_diverged_once(self):
+        """그림자 '똑같음'은 만료 없이 한 번만, 두 기준이 처음 갈리면 '갈림'을 한 번(12-24)."""
+        items = _items()
+        found = dict(vr.anomalies(items, "KR", "2026-12-14", archived=True))
+        self.assertIn("same:KR:weak", found)
+        self.assertNotIn("diverged:KR:weak", found)
+        items[2]["series"][-1]["value"] = 1001  # 12-14에 그림자만 다름
+        split = dict(vr.anomalies(items, "KR", "2026-12-14", archived=True))
+        self.assertIn("diverged:KR:weak", split)
+        self.assertIn("2026-12-14에 처음 갈림", split["diverged:KR:weak"])
+        found = {key: text for key, text in found.items() if key.startswith(vr.ONCE_PREFIXES)}
+        split = {key: text for key, text in split.items() if key.startswith(vr.ONCE_PREFIXES)}
+        fake = FakeRedis()
+        calls = []
+        original = fake.set
+
+        async def spy(key, value, ex=None, nx=False):
+            calls.append((key, ex))
+            return await original(key, value, ex=ex, nx=nx)
+
+        fake.set = spy
+
+        async def run():
+            with mock.patch.object(vr, "redis", fake):
+                return (await vr.new_flags(list(found.items())), await vr.new_flags(list(found.items())),
+                        await vr.new_flags(list(split.items())), await vr.new_flags(list(split.items())))
+
+        first, again, diverged, diverged_again = asyncio.run(run())
+        self.assertEqual(len(first), 1)
+        self.assertEqual(again, [])
+        self.assertEqual(len(diverged), 1)
+        self.assertEqual(diverged_again, [])
+        self.assertTrue(all(ex is None for key, ex in calls if ":same:" in key or ":diverged:" in key))
+
 
 class ScheduleTest(unittest.TestCase):
     def test_daily_and_weekly_windows(self):
@@ -182,6 +216,69 @@ class MentionTest(unittest.TestCase):
             self.assertTrue(asyncio.run(notify.send(content="주간 점검", kind="verify", mention=True)))
         self.assertTrue(posted["content"].startswith("<@123456789012345678> "))
         self.assertEqual(posted["allowed_mentions"], {"parse": [], "users": ["123456789012345678"]})
+
+    def test_long_digest_split_with_footer_counted(self):
+        """미장 정리처럼 꼬리말이 붙은 임베드가 많으면 6,000자(꼬리말 포함) 안으로 나눠 여러 메시지로 보냄(12-24)."""
+        footer = {"text": "참고용 정리입니다. 매수·매도 권유가 아닙니다."}
+        embeds = [{"title": f"미장 장 마감 종목 소식 정리 ({i})", "description": "가" * 1500, "footer": footer} for i in range(9)]
+        chunks = notify.chunk_embeds(embeds)
+        self.assertGreater(len(chunks), 1)
+        self.assertEqual(sum(len(chunk) for chunk in chunks), 9)
+        for chunk in chunks:
+            self.assertLessEqual(len(chunk), notify.EMBEDS_MAX)
+            self.assertLessEqual(sum(notify.embed_size(embed) for embed in chunk), 6000)
+        self.assertEqual(notify.embed_size({"title": "ab", "description": "cde", "footer": {"text": "fg"}, "fields": [{"name": "h", "value": "ij"}]}), 10)
+
+        posts = []
+
+        class Client:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def post(self, url, json):
+                posts.append(json)
+                return mock.Mock(status_code=204, raise_for_status=lambda: None)
+
+        settings = mock.Mock(discord_webhook_url="https://example.invalid/hook", discord_mention_user_id="", notify_stock_alerts=True)
+        with mock.patch.object(notify, "get_settings", return_value=settings), mock.patch.object(notify.httpx, "AsyncClient", Client):
+            self.assertTrue(asyncio.run(notify.send(content="머리말", embeds=embeds, kind="alerts")))
+        self.assertEqual(len(posts), len(chunks))
+        self.assertEqual(posts[0]["content"], "머리말")
+        self.assertTrue(all("content" not in body for body in posts[1:]))
+
+    def test_failed_send_logs_status_without_url(self):
+        import httpx
+
+        request = httpx.Request("POST", "https://example.invalid/secret-hook")
+        response = httpx.Response(400, request=request, text='{"embeds": ["Embed size exceeds maximum size of 6000"]}')
+
+        class Client:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def post(self, url, json):
+                return response
+
+        settings = mock.Mock(discord_webhook_url="https://example.invalid/secret-hook", discord_mention_user_id="", notify_stock_alerts=True)
+        with mock.patch.object(notify, "get_settings", return_value=settings), mock.patch.object(notify.httpx, "AsyncClient", Client), \
+                self.assertLogs("app.notify", level="WARNING") as logs:
+            self.assertFalse(asyncio.run(notify.send(embeds=[{"title": "t", "description": "d"}], kind="alerts")))
+        text = "\n".join(logs.output)
+        self.assertIn("400 alerts", text)
+        self.assertIn("6000", text)
+        self.assertNotIn("secret-hook", text)
 
 
 if __name__ == "__main__":

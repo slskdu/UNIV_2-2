@@ -221,15 +221,28 @@ def anomalies(items: list[dict[str, Any]], market: str, day: str, archived: bool
         if m != market or key != "shadow":
             continue
         mine, base = combined(group, index_item(groups, m, block)), combined(groups.get((m, block, "decision"), []))
-        if mine and base and len(mine["values"]) >= SAME_DAYS and mine["values"] == base["values"]:
-            found.append((f"same:{market}:{block}", f"{MARKET_NAMES[market]} {BLOCK_NAMES[block]}: {len(mine['values'])}거래일째 원본과 결과가 똑같음 — 두 약세장 기준이 갈리는 날이 아직 없어 비교 정보가 없음."))
+        if not (mine and base):
+            continue
+        if len(mine["values"]) >= SAME_DAYS and mine["values"] == base["values"]:
+            found.append((f"same:{market}:{block}", f"{MARKET_NAMES[market]} {BLOCK_NAMES[block]}: {len(mine['values'])}거래일째 원본과 결과가 똑같음 — 두 약세장 기준이 갈리는 날이 아직 없어 비교 정보가 없음. "
+                                                    "(이 알림은 한 번만 보내고, 두 기준이 처음 갈리는 날 다시 알림)"))
+        else:
+            theirs = dict(zip(base["dates"], base["values"]))
+            split_day = next((day for day, value in zip(mine["dates"], mine["values"]) if day in theirs and value != theirs[day]), None)
+            if split_day:
+                found.append((f"diverged:{market}:{block}", f"{MARKET_NAMES[market]} {BLOCK_NAMES[block]}: 두 약세장 기준이 {split_day}에 처음 갈림 — 이제부터 그림자와 원본 비교 정보가 생김."))
     return found
+
+
+# 한 번만 보내는 알림(12-24): 그림자 '똑같음'이 7일마다 반복되던 것 → 처음 한 번, 갈린 날 한 번.
+ONCE_PREFIXES = ("same:", "diverged:")
 
 
 async def new_flags(found: list[tuple[str, str]]) -> list[str]:
     fresh = []
     for key, text in found:
-        if await redis.set(f"verify:flag:{key}", "1", nx=True, ex=FLAG_SECONDS):
+        ttl = None if key.startswith(ONCE_PREFIXES) else FLAG_SECONDS
+        if await redis.set(f"verify:flag:{key}", "1", nx=True, ex=ttl):
             fresh.append(text)
     return fresh
 

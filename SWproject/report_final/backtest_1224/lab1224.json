@@ -1,0 +1,634 @@
+{
+ "KR": {
+  "windows": 48,
+  "split": "2024-11-28",
+  "train_n": 24,
+  "test_n": 12,
+  "rows": [
+   {
+    "key": "decision",
+    "label": "판단 모듈(지금)",
+    "extra": false,
+    "count": 48,
+    "min": -0.11669396959999989,
+    "p25": 0.035913533575000045,
+    "median": 0.17315260934999988,
+    "p75": 0.4156185437749999,
+    "max": 1.4062285018000003,
+    "mean": 0.2915079992583333,
+    "beat_index": 0.5208333333333334,
+    "median_excess": 0.019777462297040804,
+    "mean_excess": -0.021805793380091473,
+    "median_excess_ci90": [
+     -0.1286,
+     0.0826
+    ],
+    "p_value": 0.643871225754849,
+    "median_drawdown": -0.15222106750464237,
+    "trades_per_year": 170.29166666666666,
+    "turnover": 5.442376361224562,
+    "median_volatility": 0.18054488013005615,
+    "median_sharpe": 0.9693814312884486,
+    "median_calmar": 1.0503950262194486,
+    "p_holm": 1.0
+   },
+   {
+    "key": "decision_noweak",
+    "label": "① 판단 모듈 − 약세장 규칙",
+    "extra": false,
+    "count": 48,
+    "min": -0.17929890719999997,
+    "p25": 0.035989117925000036,
+    "median": 0.1614111481,
+    "p75": 0.36545067625000005,
+    "max": 1.4062285018000003,
+    "mean": 0.2786640402916667,
+    "beat_index": 0.5416666666666666,
+    "median_excess": 0.009858229510270544,
+    "mean_excess": -0.034649752346758135,
+    "median_excess_ci90": [
+     -0.2041,
+     0.1152
+    ],
+    "p_value": 0.6722655468906219,
+    "median_drawdown": -0.1900626852748894,
+    "trades_per_year": 53.958333333333336,
+    "turnover": 5.7989821452507195,
+    "median_volatility": 0.23998079536728364,
+    "median_sharpe": 0.8024765954752298,
+    "median_calmar": 0.9720782584393413,
+    "p_holm": 1.0
+   },
+   {
+    "key": "simple",
+    "label": "단순 방식(5종목, 손절)",
+    "extra": false,
+    "count": 48,
+    "min": -0.12172862019999997,
+    "p25": 0.10252887049999998,
+    "median": 0.21546495884999994,
+    "p75": 0.4164884939249999,
+    "max": 1.1802102348,
+    "mean": 0.29341177856666667,
+    "beat_index": 0.5833333333333334,
+    "median_excess": 0.06796870019961232,
+    "mean_excess": -0.019902014071758154,
+    "median_excess_ci90": [
+     -0.3422,
+     0.1726
+    ],
+    "p_value": 0.5882823435312937,
+    "median_drawdown": -0.21215916029827542,
+    "trades_per_year": 31.5,
+    "turnover": 3.7495881848380344,
+    "median_volatility": 0.26149918574303066,
+    "median_sharpe": 0.9262286067646355,
+    "median_calmar": 1.0836351186930822,
+    "p_holm": 1.0
+   },
+   {
+    "key": "simple10",
+    "label": "단순 10종목(손절, 매일 채움)",
+    "extra": false,
+    "count": 48,
+    "min": -0.11584841690000003,
+    "p25": 0.1512527509,
+    "median": 0.25642798925,
+    "p75": 0.4353368357,
+    "max": 0.9193615645,
+    "mean": 0.3131925772208333,
+    "beat_index": 0.6666666666666666,
+    "median_excess": 0.10624461634210569,
+    "mean_excess": -0.00012121541759158953,
+    "median_excess_ci90": [
+     -0.1458,
+     0.1845
+    ],
+    "p_value": 0.5456908618276345,
+    "median_drawdown": -0.19049954796129537,
+    "trades_per_year": 64.9375,
+    "turnover": 3.819146865284898,
+    "median_volatility": 0.2215183211699483,
+    "median_sharpe": 1.0601143590810087,
+    "median_calmar": 1.4176832777736184,
+    "p_holm": 1.0
+   },
+   {
+    "key": "monthly10",
+    "label": "② 10종목 월 1회 교체(손절 없음)",
+    "extra": false,
+    "count": 48,
+    "min": -0.12106741079999994,
+    "p25": 0.2401649026,
+    "median": 0.49575002675,
+    "p75": 0.6829734667749998,
+    "max": 2.2036411464,
+    "mean": 0.5498828946833333,
+    "beat_index": 0.7916666666666666,
+    "median_excess": 0.1649159618113203,
+    "mean_excess": 0.23656910204490844,
+    "median_excess_ci90": [
+     0.0697,
+     0.4831
+    ],
+    "p_value": 0.01979604079184163,
+    "median_drawdown": -0.1859089585243266,
+    "trades_per_year": 167.83333333333334,
+    "turnover": 8.162680014391698,
+    "median_volatility": 0.2560586192768447,
+    "median_sharpe": 1.5908317644001286,
+    "median_calmar": 2.5166281848027596,
+    "p_holm": 0.09898020395920816
+   },
+   {
+    "key": "quarterly10",
+    "label": "석 달 교체 10종목",
+    "extra": false,
+    "count": 48,
+    "min": -0.1708083948000001,
+    "p25": 0.1713498996249999,
+    "median": 0.4029467900999999,
+    "p75": 0.815481757575,
+    "max": 2.0292331922000004,
+    "mean": 0.5296548513145832,
+    "beat_index": 0.8541666666666666,
+    "median_excess": 0.21582998454330782,
+    "mean_excess": 0.21634105867615858,
+    "median_excess_ci90": [
+     0.1631,
+     0.3215
+    ],
+    "p_value": 0.003799240151969606,
+    "median_drawdown": -0.2011842250493826,
+    "trades_per_year": 57.5,
+    "turnover": 3.044368138031412,
+    "median_volatility": 0.2611629893932995,
+    "median_sharpe": 1.5571837545465037,
+    "median_calmar": 1.9881895240768739,
+    "p_holm": 0.022795440911817635
+   },
+   {
+    "key": "index",
+    "label": "코스피 보유",
+    "extra": false,
+    "count": 48,
+    "min": -0.20914173113449308,
+    "p25": -0.013213019952461186,
+    "median": 0.07874916104894214,
+    "p75": 0.48428986632813487,
+    "max": 2.1397421394812177,
+    "mean": 0.3133137926384248,
+    "beat_index": null,
+    "median_excess": null,
+    "mean_excess": null,
+    "median_excess_ci90": null,
+    "p_value": null,
+    "median_drawdown": -0.16973891643825495,
+    "trades_per_year": 1.0,
+    "turnover": 1.0,
+    "median_volatility": 0.19545406666470144,
+    "median_sharpe": 0.5496124593150951,
+    "median_calmar": 0.5420273037596064
+   }
+  ],
+  "pairs": [
+   {
+    "a": "decision_noweak",
+    "b": "decision",
+    "median_diff": 0.0,
+    "mean_diff": -0.01284395896666666,
+    "a_wins": 0.4375,
+    "p_two_sided": 0.46590681863627276
+   },
+   {
+    "a": "monthly10",
+    "b": "simple",
+    "median_diff": 0.18317540880000016,
+    "mean_diff": 0.2564711161166667,
+    "a_wins": 0.8125,
+    "p_two_sided": 0.0015996800639872025
+   },
+   {
+    "a": "monthly10",
+    "b": "quarterly10",
+    "median_diff": 0.06246318405000001,
+    "mean_diff": 0.020228043368750028,
+    "a_wins": 0.625,
+    "p_two_sided": 0.6146770645870826
+   },
+   {
+    "a": "simple10",
+    "b": "simple",
+    "median_diff": 0.020639487350000096,
+    "mean_diff": 0.019780798654166678,
+    "a_wins": 0.5833333333333334,
+    "p_two_sided": 0.4107178564287143
+   }
+  ],
+  "split_rows": [
+   {
+    "key": "decision",
+    "train_median": 0.03335418215000008,
+    "train_beat": 0.6666666666666666,
+    "test_median": 0.7581855899000001,
+    "test_beat": 0.08333333333333333
+   },
+   {
+    "key": "decision_noweak",
+    "train_median": 0.12948895024999996,
+    "train_beat": 0.7916666666666666,
+    "test_median": 0.6767885998500001,
+    "test_beat": 0.08333333333333333
+   },
+   {
+    "key": "simple",
+    "train_median": 0.14385560785000007,
+    "train_beat": 0.8333333333333334,
+    "test_median": 0.5486492303,
+    "test_beat": 0.0
+   },
+   {
+    "key": "simple10",
+    "train_median": 0.2337472854,
+    "train_beat": 1.0,
+    "test_median": 0.49691174260000004,
+    "test_beat": 0.0
+   },
+   {
+    "key": "monthly10",
+    "train_median": 0.50303251095,
+    "train_beat": 1.0,
+    "test_median": 0.9238499792,
+    "test_beat": 0.3333333333333333
+   },
+   {
+    "key": "quarterly10",
+    "train_median": 0.31867702785000007,
+    "train_beat": 1.0,
+    "test_median": 0.9687728348500001,
+    "test_beat": 0.5833333333333334
+   },
+   {
+    "key": "index",
+    "train_median": 0.03333295453990459,
+    "train_beat": null,
+    "test_median": 1.0446279581857383,
+    "test_beat": null
+   }
+  ]
+ },
+ "US": {
+  "windows": 50,
+  "split": "2024-11-25",
+  "train_n": 25,
+  "test_n": 13,
+  "rows": [
+   {
+    "key": "decision",
+    "label": "판단 모듈(지금)",
+    "extra": false,
+    "count": 50,
+    "min": -0.1305101424099998,
+    "p25": -0.018965845421018535,
+    "median": 0.08952495735382515,
+    "p75": 0.25191022521576883,
+    "max": 0.5158259364357252,
+    "mean": 0.11658266933502269,
+    "beat_index": 0.44,
+    "median_excess": -0.027418784618394754,
+    "mean_excess": -0.021494539218286163,
+    "median_excess_ci90": [
+     -0.0623,
+     0.001
+    ],
+    "p_value": 0.9538092381523695,
+    "median_drawdown": -0.10405266675154506,
+    "trades_per_year": 175.32,
+    "turnover": 5.352279269724283,
+    "median_volatility": 0.1367548925040059,
+    "median_sharpe": 0.642586075919578,
+    "median_calmar": 0.8692968203848692,
+    "p_holm": 1.0
+   },
+   {
+    "key": "decision_noweak",
+    "label": "① 판단 모듈 − 약세장 규칙",
+    "extra": false,
+    "count": 50,
+    "min": -0.1964371659082499,
+    "p25": -0.0596363693738248,
+    "median": 0.04313343369433764,
+    "p75": 0.2532801292835875,
+    "max": 0.41779494100345027,
+    "mean": 0.08755847331371217,
+    "beat_index": 0.38,
+    "median_excess": -0.07406958970534017,
+    "mean_excess": -0.05051873523959669,
+    "median_excess_ci90": [
+     -0.1284,
+     0.0272
+    ],
+    "p_value": 0.8862227554489103,
+    "median_drawdown": -0.15875644442095255,
+    "trades_per_year": 68.1,
+    "turnover": 6.834656819634383,
+    "median_volatility": 0.18523512574979142,
+    "median_sharpe": 0.33004825439816815,
+    "median_calmar": 0.24343662541193517,
+    "p_holm": 1.0
+   },
+   {
+    "key": "simple",
+    "label": "단순 방식(5종목, 손절)",
+    "extra": false,
+    "count": 50,
+    "min": -0.17910940667197484,
+    "p25": 0.021346287192100133,
+    "median": 0.12787043309978774,
+    "p75": 0.25890742276681894,
+    "max": 0.41492051758412507,
+    "mean": 0.13825566007869267,
+    "beat_index": 0.5,
+    "median_excess": 0.0003395294641718172,
+    "mean_excess": 0.0001784515253838226,
+    "median_excess_ci90": [
+     -0.0346,
+     0.0517
+    ],
+    "p_value": 0.498500299940012,
+    "median_drawdown": -0.14563729350279864,
+    "trades_per_year": 23.54,
+    "turnover": 2.776933507591701,
+    "median_volatility": 0.17935207283843546,
+    "median_sharpe": 0.7709326819497371,
+    "median_calmar": 0.732070265854585,
+    "p_holm": 1.0
+   },
+   {
+    "key": "simple10",
+    "label": "단순 10종목(손절, 매일 채움)",
+    "extra": false,
+    "count": 50,
+    "min": -0.1659022237668749,
+    "p25": 0.04020943488760648,
+    "median": 0.12710554855837508,
+    "p75": 0.2440589823509941,
+    "max": 0.3832463155576502,
+    "mean": 0.13823928846259562,
+    "beat_index": 0.46,
+    "median_excess": -0.01375283034767305,
+    "mean_excess": 0.00016207990928681637,
+    "median_excess_ci90": [
+     -0.0448,
+     0.0321
+    ],
+    "p_value": 0.5012997400519896,
+    "median_drawdown": -0.1230084709111195,
+    "trades_per_year": 48.26,
+    "turnover": 2.8003321324750283,
+    "median_volatility": 0.15371172213306683,
+    "median_sharpe": 0.9278499615236537,
+    "median_calmar": 1.1412411293264881,
+    "p_holm": 1.0
+   },
+   {
+    "key": "monthly10",
+    "label": "② 10종목 월 1회 교체(손절 없음)",
+    "extra": false,
+    "count": 50,
+    "min": -0.20237492369417487,
+    "p25": -0.010320747007581094,
+    "median": 0.1275881655791502,
+    "p75": 0.2557343482227565,
+    "max": 0.44933657569675023,
+    "mean": 0.11680680503111268,
+    "beat_index": 0.46,
+    "median_excess": -0.018359235450027156,
+    "mean_excess": -0.021270403522196158,
+    "median_excess_ci90": [
+     -0.0678,
+     0.0221
+    ],
+    "p_value": 0.8092381523695261,
+    "median_drawdown": -0.15666658859150184,
+    "trades_per_year": 176.32,
+    "turnover": 8.629151110690627,
+    "median_volatility": 0.17552785752654831,
+    "median_sharpe": 0.7891353306841272,
+    "median_calmar": 0.9287315234921347,
+    "p_holm": 1.0
+   },
+   {
+    "key": "idx50",
+    "label": "S&P 50% + 단순 10",
+    "extra": false,
+    "count": 50,
+    "min": -0.17692312551109213,
+    "p25": 0.06549580399871141,
+    "median": 0.16530471179808615,
+    "p75": 0.233941113840138,
+    "max": 0.3432249962592202,
+    "mean": 0.13815824850795225,
+    "beat_index": 0.46,
+    "median_excess": -0.006876415173836525,
+    "mean_excess": 8.103995464341152e-05,
+    "median_excess_ci90": [
+     -0.0224,
+     0.016
+    ],
+    "p_value": 0.5012997400519896,
+    "median_drawdown": -0.11023971998793464,
+    "trades_per_year": 48.26,
+    "turnover": 1.900166066237514,
+    "median_volatility": 0.141767364819528,
+    "median_sharpe": 1.0854108894523522,
+    "median_calmar": 1.5633216403620989,
+    "p_holm": 1.0
+   },
+   {
+    "key": "idx70",
+    "label": "④ S&P 70% + 단순 10",
+    "extra": false,
+    "count": 50,
+    "min": -0.18845575659162894,
+    "p25": 0.07819355340961393,
+    "median": 0.15936358285191587,
+    "p75": 0.22714248950946653,
+    "max": 0.3382787179881781,
+    "mean": 0.13812583252609487,
+    "beat_index": 0.46,
+    "median_excess": -0.004125849104301804,
+    "mean_excess": 4.862397278603936e-05,
+    "median_excess_ci90": [
+     -0.0135,
+     0.0096
+    ],
+    "p_value": 0.5012997400519896,
+    "median_drawdown": -0.10698353832878621,
+    "trades_per_year": 48.26,
+    "turnover": 1.5400996397425089,
+    "median_volatility": 0.14162291506866753,
+    "median_sharpe": 1.0486998196628452,
+    "median_calmar": 1.5450342955278804,
+    "p_holm": 1.0
+   },
+   {
+    "key": "idx70m",
+    "label": "④ S&P 70% + 월 교체 10",
+    "extra": false,
+    "count": 50,
+    "min": -0.19142584427489417,
+    "p25": 0.06135716053128948,
+    "median": 0.15481455221105733,
+    "p75": 0.22166731299375125,
+    "max": 0.3237059133462896,
+    "mean": 0.13169608749665,
+    "beat_index": 0.46,
+    "median_excess": -0.005507770635008069,
+    "mean_excess": -0.0063811210566588625,
+    "median_excess_ci90": [
+     -0.0203,
+     0.0066
+    ],
+    "p_value": 0.8092381523695261,
+    "median_drawdown": -0.10644801875498916,
+    "trades_per_year": 176.32,
+    "turnover": 3.2887453332071885,
+    "median_volatility": 0.14692980133264302,
+    "median_sharpe": 1.0207822734346774,
+    "median_calmar": 1.1127489273833482,
+    "p_holm": 1.0
+   },
+   {
+    "key": "index",
+    "label": "S&P 500 보유",
+    "extra": false,
+    "count": 50,
+    "min": -0.2057547032124345,
+    "p25": 0.09334586031720177,
+    "median": 0.15764205136979526,
+    "p75": 0.2231586849562443,
+    "max": 0.3308593005816154,
+    "mean": 0.13807720855330888,
+    "beat_index": null,
+    "median_excess": null,
+    "mean_excess": null,
+    "median_excess_ci90": null,
+    "p_value": null,
+    "median_drawdown": -0.10290744664584206,
+    "trades_per_year": 1.0,
+    "turnover": 1.0,
+    "median_volatility": 0.15356418539215783,
+    "median_sharpe": 0.9954519446722141,
+    "median_calmar": 1.220157966420825
+   }
+  ],
+  "pairs": [
+   {
+    "a": "decision_noweak",
+    "b": "decision",
+    "median_diff": -0.04863887462188743,
+    "mean_diff": -0.029024196021310525,
+    "a_wins": 0.3,
+    "p_two_sided": 0.4611077784443111
+   },
+   {
+    "a": "idx70",
+    "b": "index",
+    "median_diff": -0.004125849104301804,
+    "mean_diff": 4.862397278603936e-05,
+    "a_wins": 0.46,
+    "p_two_sided": 0.9978004399120176
+   },
+   {
+    "a": "idx70",
+    "b": "idx50",
+    "median_diff": 0.002750566069534721,
+    "mean_diff": -3.2415981857372154e-05,
+    "a_wins": 0.54,
+    "p_two_sided": 0.9978004399120176
+   },
+   {
+    "a": "idx70m",
+    "b": "index",
+    "median_diff": -0.005507770635008069,
+    "mean_diff": -0.0063811210566588625,
+    "a_wins": 0.46,
+    "p_two_sided": 0.38192361527694463
+   },
+   {
+    "a": "monthly10",
+    "b": "simple",
+    "median_diff": -0.03511635728787499,
+    "mean_diff": -0.021448855047579995,
+    "a_wins": 0.4,
+    "p_two_sided": 0.5966806638672265
+   }
+  ],
+  "split_rows": [
+   {
+    "key": "decision",
+    "train_median": 0.12426469154745012,
+    "train_beat": 0.48,
+    "test_median": 0.10277879357060016,
+    "test_beat": 0.46153846153846156
+   },
+   {
+    "key": "decision_noweak",
+    "train_median": 0.15838294768555006,
+    "train_beat": 0.6,
+    "test_median": -0.021738795389949828,
+    "test_beat": 0.15384615384615385
+   },
+   {
+    "key": "simple",
+    "train_median": 0.15961011959265026,
+    "train_beat": 0.64,
+    "test_median": 0.13510893916122524,
+    "test_beat": 0.3076923076923077
+   },
+   {
+    "key": "simple10",
+    "train_median": 0.15871191846787513,
+    "train_beat": 0.56,
+    "test_median": 0.13280764218532526,
+    "test_beat": 0.46153846153846156
+   },
+   {
+    "key": "monthly10",
+    "train_median": 0.09235602416230027,
+    "train_beat": 0.4,
+    "test_median": 0.24121894951527523,
+    "test_beat": 0.8461538461538461
+   },
+   {
+    "key": "idx50",
+    "train_median": 0.16827385255776184,
+    "train_beat": 0.56,
+    "test_median": 0.17525514404628062,
+    "test_beat": 0.46153846153846156
+   },
+   {
+    "key": "idx70",
+    "train_median": 0.16095985935962487,
+    "train_beat": 0.56,
+    "test_median": 0.1828128531529829,
+    "test_beat": 0.46153846153846156
+   },
+   {
+    "key": "idx70m",
+    "train_median": 0.12149923996772416,
+    "train_beat": 0.4,
+    "test_median": 0.1935181748440935,
+    "test_beat": 0.8461538461538461
+   },
+   {
+    "key": "index",
+    "train_median": 0.1450437224436798,
+    "train_beat": null,
+    "test_median": 0.1874762581221865,
+    "test_beat": null
+   }
+  ]
+ }
+}

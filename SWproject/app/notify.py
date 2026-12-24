@@ -45,21 +45,49 @@ def _clip(text: str, size: int) -> str:
     return text if len(text) <= size else text[: size - 1] + "…"
 
 
-def fit_embeds(embeds: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Discord 한도에 맞게 자릅니다."""
-    out, total = [], 0
-    for embed in embeds[:EMBEDS_MAX]:
-        embed = {**embed, "title": _clip(embed.get("title", ""), 250), "description": _clip(embed.get("description", ""), DESCRIPTION_MAX)}
-        size = len(embed["title"]) + len(embed["description"])
-        if total + size > TOTAL_MAX:
-            room = TOTAL_MAX - total - len(embed["title"])
-            if room < 100:
-                break
-            embed["description"] = _clip(embed["description"], room)
-            size = len(embed["title"]) + len(embed["description"])
-        out.append(embed)
+MESSAGES_MAX = 5  # 임베드가 한 메시지 한도를 넘으면 나눠 보내는 최대 개수
+
+
+def embed_size(embed: dict[str, Any]) -> int:
+    """Discord가 6,000자 한도에 세는 글자 수: 제목·설명·꼬리말·작성자·필드(12-24: 꼬리말을 빼고 세다 미장 정리가 400으로 실패)."""
+    size = len(embed.get("title") or "") + len(embed.get("description") or "")
+    size += len((embed.get("footer") or {}).get("text") or "") + len((embed.get("author") or {}).get("name") or "")
+    size += sum(len(field.get("name") or "") + len(field.get("value") or "") for field in embed.get("fields") or [])
+    return size
+
+
+def _fit_one(embed: dict[str, Any]) -> dict[str, Any]:
+    embed = {**embed, "title": _clip(embed.get("title", ""), 250), "description": _clip(embed.get("description", ""), DESCRIPTION_MAX)}
+    over = embed_size(embed) - TOTAL_MAX
+    if over > 0:
+        embed["description"] = _clip(embed["description"], max(100, len(embed["description"]) - over))
+    return embed
+
+
+def chunk_embeds(embeds: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    """한 메시지에 임베드 10개·6,000자(여유 두고 TOTAL_MAX)까지 넣고, 넘치면 다음 메시지로 나눕니다(최대 MESSAGES_MAX개)."""
+    chunks: list[list[dict[str, Any]]] = []
+    current: list[dict[str, Any]] = []
+    total = 0
+    for embed in embeds:
+        embed = _fit_one(embed)
+        size = embed_size(embed)
+        if current and (len(current) >= EMBEDS_MAX or total + size > TOTAL_MAX):
+            chunks.append(current)
+            current, total = [], 0
+        current.append(embed)
         total += size
-    return out
+    if current:
+        chunks.append(current)
+    if len(chunks) > MESSAGES_MAX:
+        logger.warning("discord embeds cut: %d messages -> %d", len(chunks), MESSAGES_MAX)
+    return chunks[:MESSAGES_MAX]
+
+
+def fit_embeds(embeds: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """한 메시지에 들어가는 만큼(첫 묶음)."""
+    chunks = chunk_embeds(embeds)
+    return chunks[0] if chunks else []
 
 
 async def send(content: str = "", embeds: list[dict[str, Any]] | None = None, kind: str = "", mention: bool = False) -> bool:
@@ -74,18 +102,26 @@ async def send(content: str = "", embeds: list[dict[str, Any]] | None = None, ki
         payload["allowed_mentions"] = {"parse": [], "users": [user]}
     if content:
         payload["content"] = _clip(content, CONTENT_MAX)
+    payloads = [payload]
     if embeds:
-        payload["embeds"] = fit_embeds(embeds)
+        chunks = chunk_embeds(embeds)
+        payloads = [{**payload, "embeds": chunk} if index == 0 else
+                     {"username": payload["username"], "allowed_mentions": {"parse": []}, "embeds": chunk}
+                     for index, chunk in enumerate(chunks)] or [payload]
     try:
         async with httpx.AsyncClient(timeout=10) as client:
-            response = await client.post(get_settings().discord_webhook_url, json=payload)
-            if response.status_code == 429:
-                await asyncio.sleep(min(5.0, float(response.json().get("retry_after", 1))))
-                response = await client.post(get_settings().discord_webhook_url, json=payload)
-            response.raise_for_status()
+            for body in payloads:
+                response = await client.post(get_settings().discord_webhook_url, json=body)
+                if response.status_code == 429:
+                    await asyncio.sleep(min(5.0, float(response.json().get("retry_after", 1))))
+                    response = await client.post(get_settings().discord_webhook_url, json=body)
+                response.raise_for_status()
         return True
-    except Exception as error:  # 웹훅 주소가 로그에 남지 않게 메시지만
-        logger.warning("discord notify failed: %s", type(error).__name__)
+    except httpx.HTTPStatusError as error:  # 웹훅 주소가 로그에 남지 않게 상태 코드와 Discord 응답 앞부분만
+        logger.warning("discord notify failed: %s %s %s", error.response.status_code, kind or "-", _clip(error.response.text, 200).replace("\n", " "))
+        return False
+    except Exception as error:
+        logger.warning("discord notify failed: %s %s", type(error).__name__, kind or "-")
         return False
 
 
