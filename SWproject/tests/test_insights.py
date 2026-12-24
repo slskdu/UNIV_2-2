@@ -1407,6 +1407,30 @@ class PortfolioRuleTest(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(run["series"][-1]["value"], run["cash"] + 5_000 * 100 + held["C"]["shares"] * 66, places=2)
         self.assertEqual(run["closed"][0]["exit_reason"], "고점 대비 −10%")
 
+    def test_replay_rotate_every_waits_for_schedule(self):
+        """정기 통째 교체(rotate_every)는 다시 계산할 때도 정한 거래일이 지나기 전에는 새 추천으로 바꾸지 않음(12-24)."""
+        from app.managed import simulate_managed
+
+        def bars(closes):
+            return [{"date": f"2026-11-{day:02d}", "open": close, "close": close} for day, close in zip(range(2, 2 + len(closes)), closes)]
+
+        portfolio = {"id": "r", "market": "KR", "source": "all", "created_date": "2026-11-01", "capital": 1_000_000,
+                     "picks": [{"symbol": "A", "name": "에이"}, {"symbol": "B", "name": "비"}]}
+        snapshots = [{"date": "2026-11-01", "generated_at": "2026-11-01 18:00",
+                      "items": [{"symbol": "A", "name": "에이", "kind": "combined"}, {"symbol": "B", "name": "비", "kind": "combined"}]},
+                     {"date": "2026-11-03", "generated_at": "2026-11-03 18:00",
+                      "items": [{"symbol": "A", "name": "에이", "kind": "combined"}, {"symbol": "D", "name": "디", "kind": "combined"}]},
+                     {"date": "2026-11-07", "generated_at": "2026-11-07 18:00",
+                      "items": [{"symbol": "E", "name": "이", "kind": "combined"}, {"symbol": "D", "name": "디", "kind": "combined"}]}]
+        prices = {symbol: bars([100] * 9) for symbol in ("A", "B", "D", "E")}
+        daily = simulate_managed(portfolio, prices, bars([100] * 9), snapshots, "2026-11-10", 0.0, 1.0, 0.05, rotate=True)
+        self.assertEqual({h["symbol"] for h in daily["holdings"]}, {"D", "E"})  # 교체 일정 없으면 새 추천마다
+        timed = simulate_managed(portfolio, prices, bars([100] * 9), snapshots, "2026-11-10", 0.0, 1.0, 0.05, rotate=True, rotate_every=5)
+        actions = [(t["date"], t["action"], t["symbol"]) for t in timed["trades"]]
+        self.assertNotIn(("2026-11-04", "sell", "B"), actions)  # 11-03 추천은 교체 날(5거래일 뒤)이 아니라 무시
+        self.assertIn(("2026-11-07", "sell", "B"), actions)  # 11-02 처음 산 뒤 5거래일째(11-07)에 그때 최신 추천(11-03)으로 교체
+        self.assertEqual({h["symbol"] for h in timed["holdings"]}, {"A", "D"})  # 11-07 저녁 추천은 다음 교체 때까지 무시
+
     def test_managed_rotate_replaces_dropped_holdings(self):
         from app.managed import simulate_managed
 

@@ -950,7 +950,8 @@ async def replay_managed(fetch, portfolio: dict[str, Any], prices: dict[str, lis
     trail, rotate = managed_params(portfolio)
     decide = managed_strategy(portfolio) != "simple" if decide is None else decide
     for _ in range(30):
-        run = simulate_managed(portfolio, prices, prices.get(index_symbol, []), history, last_day, COST, trail, TRAIL_ARM, rotate, decide=decide)
+        run = simulate_managed(portfolio, prices, prices.get(index_symbol, []), history, last_day, COST, trail, TRAIL_ARM, rotate, decide=decide,
+                               rotate_every=(portfolio.get("managed") or {}).get("rotate_every"))
         if not run.get("missing"):
             return run
         prices.update(await fetch(run["missing"]))
@@ -990,7 +991,7 @@ def evaluate_managed(portfolio: dict[str, Any], prices: dict[str, list[dict[str,
     else:
         trail, rotate = managed_params(portfolio)
         run = simulate_managed(portfolio, prices, index_candles, snapshots, end, cost, trail, TRAIL_ARM, rotate,
-                               decide=managed_strategy(portfolio) != "simple")
+                               decide=managed_strategy(portfolio) != "simple", rotate_every=(portfolio.get("managed") or {}).get("rotate_every"))
         if run.get("missing"):
             return run
     capital = portfolio["capital"]

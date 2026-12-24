@@ -376,13 +376,15 @@ def replay_book(portfolio: dict[str, Any], prices: dict[str, list[dict[str, Any]
                 snapshots: list[dict[str, Any]], end: str, cost: float, trail: float, arm: float, rotate: bool = False,
                 decide: bool | str = False, reviews: dict[str, dict[str, dict[str, str]]] | None = None,
                 rules: frozenset[str] | None = None, min_score: float | None = None, gap: bool = False,
-                ctx_options: dict[str, Any] | None = None, book_factory: Any = None) -> Book | dict[str, Any]:
+                ctx_options: dict[str, Any] | None = None, book_factory: Any = None, rotate_every: int | None = None) -> Book | dict[str, Any]:
     """만든 날 다음 거래일부터 end까지 일봉으로 다시 계산(시가에 사고, 종가에 매도 판단).
     decide=True면 판단 모듈(app/decision.py)로 살 종목을 거르고 매도 기준 전체를 봅니다(시장 약세·추천 근거·위험 지정 등).
     rules·min_score: 검증(app/validation.py)에서 규칙을 하나씩 끄거나 기준값을 바꿔 볼 때. gap=True면 시가가 전날 종가보다
     +GAP_LIMIT 넘게 높게 시작한 종목은 그날 사지 않습니다(예약 주문과 같은 규칙).
     prices에 없는 종목을 사야 하면 {"missing": [...]}를 돌려줍니다(받아서 다시 부르면 됨).
-    book_factory: 비용을 다르게 매기는 장부(논문 검증 app/paper_study.py의 CostBook). 없으면 보통 장부(Book)."""
+    book_factory: 비용을 다르게 매기는 장부(논문 검증 app/paper_study.py의 CostBook). 없으면 보통 장부(Book).
+    rotate_every: 정기 통째 교체(석 달 교체 그림자, managed.rotate_every). 처음 산 날부터 그 거래일 수가 지나기 전에는
+    지난 교체 때의 추천만 보고, 지난 뒤 새 추천이 나오면 그것으로 교체(실제 운용 rotation_due·visible_history와 같은 뜻, 12-24)."""
     created, market = portfolio["created_date"], portfolio["market"]
     if rules is None:  # 실제 운용과 같은 규칙(시장별로 끈 규칙 빼고)
         from .decision import live_rules
@@ -395,9 +397,17 @@ def replay_book(portfolio: dict[str, Any], prices: dict[str, list[dict[str, Any]
     calendar = sorted({row["date"] for row in index_candles if created < row["date"] <= end}
                       or {row["date"] for pick in book.picks for row in prices.get(pick["symbol"], []) if created < row["date"] <= end})
     ready_all = usable_snapshots(snapshots, book.source)
-    for day in calendar:
+    held_snapshot, rotated_index = None, None  # 정기 교체: 지난 교체 때 쓴 추천과 그날(달력 위치)
+    for position, day in enumerate(calendar):
         ready = [snapshot for snapshot in ready_all if available(snapshot, day, market)]
         snapshot = ready[-1] if ready else None
+        if rotate_every:
+            if rotated_index is not None and position - rotated_index < rotate_every:
+                snapshot = held_snapshot
+            elif snapshot is not None and snapshot is not held_snapshot:
+                held_snapshot, rotated_index = snapshot, position
+            else:
+                snapshot = held_snapshot
 
         def opening(symbol: str, day: str = day) -> float | None:
             bar = bars.get(symbol, {}).get(day)
@@ -612,9 +622,9 @@ def book_view(state: dict[str, Any], cost: float, prices: dict[str, list[dict[st
 
 def simulate_managed(portfolio: dict[str, Any], prices: dict[str, list[dict[str, Any]]], index_candles: list[dict[str, Any]],
                      snapshots: list[dict[str, Any]], end: str, cost: float, trail: float, arm: float,
-                     rotate: bool = False, decide: bool = False) -> dict[str, Any]:
+                     rotate: bool = False, decide: bool = False, rotate_every: int | None = None) -> dict[str, Any]:
     """일봉으로 다시 계산한 결과(화면용). prices에 없는 종목을 사야 하면 {"missing": [...]}."""
-    book = replay_book(portfolio, prices, index_candles, snapshots, end, cost, trail, arm, rotate, decide)
+    book = replay_book(portfolio, prices, index_candles, snapshots, end, cost, trail, arm, rotate, decide, rotate_every=rotate_every)
     if isinstance(book, dict):
         return book
     return {**book_view(book.state(), cost, prices, end), "state": book.state()}

@@ -1,0 +1,457 @@
+{
+ "stop": {
+  "KR": {
+   "windows": 48,
+   "rows": [
+    {
+     "key": "simple",
+     "label": "단순 5종목(손절)",
+     "median": 0.21546495884999994,
+     "beat_index": 0.5833333333333334,
+     "median_drawdown": -0.21215916029827542,
+     "trades_per_year": 31.5,
+     "p_value": 0.5882823435312937,
+     "p_holm": 1.0,
+     "median_sharpe": 0.9262286067646355
+    },
+    {
+     "key": "simple_nostop",
+     "label": "단순 5종목(손절 없음)",
+     "median": 0.3512495686499999,
+     "beat_index": 0.6666666666666666,
+     "median_drawdown": -0.22514240706869398,
+     "trades_per_year": 5.0,
+     "p_value": 0.22695460907818435,
+     "p_holm": 0.9078184363127374,
+     "median_sharpe": 1.0532370702968066
+    },
+    {
+     "key": "simple10",
+     "label": "단순 10종목(손절)",
+     "median": 0.25642798925,
+     "beat_index": 0.6666666666666666,
+     "median_drawdown": -0.19049954796129537,
+     "trades_per_year": 64.9375,
+     "p_value": 0.5456908618276345,
+     "p_holm": 1.0,
+     "median_sharpe": 1.0601143590810087
+    },
+    {
+     "key": "simple10_nostop",
+     "label": "단순 10종목(손절 없음)",
+     "median": 0.44620370759999994,
+     "beat_index": 0.75,
+     "median_drawdown": -0.1930327972349643,
+     "trades_per_year": 10.0,
+     "p_value": 0.012997400519896021,
+     "p_holm": 0.0649870025994801,
+     "median_sharpe": 1.308119343996695
+    },
+    {
+     "key": "quarterly10",
+     "label": "석 달 교체 10종목(손절 없음)",
+     "median": 0.4029467900999999,
+     "beat_index": 0.8541666666666666,
+     "median_drawdown": -0.2011842250493826,
+     "trades_per_year": 57.5,
+     "p_value": 0.003799240151969606,
+     "p_holm": 0.022795440911817635,
+     "median_sharpe": 1.5571837545465037
+    },
+    {
+     "key": "quarterly10_stop",
+     "label": "석 달 교체 10종목(손절 12%)",
+     "median": 0.2536292003499999,
+     "beat_index": 0.6875,
+     "median_drawdown": -0.14645906025139632,
+     "trades_per_year": 69.1875,
+     "p_value": 0.46770645870825833,
+     "p_holm": 1.0,
+     "median_sharpe": 1.3101547386596648
+    },
+    {
+     "key": "index",
+     "label": "지수 보유",
+     "median": 0.07874916104894214,
+     "beat_index": null,
+     "median_drawdown": -0.16973891643825495,
+     "trades_per_year": 1.0,
+     "p_value": null,
+     "p_holm": null,
+     "median_sharpe": 0.5496124593150951
+    }
+   ],
+   "pairs": [
+    {
+     "a": "simple_nostop",
+     "b": "simple",
+     "median_diff": 0.08971646995000004,
+     "mean_diff": 0.1618643348916667,
+     "a_wins": 0.5833333333333334,
+     "p_two_sided": 0.012397520495900819
+    },
+    {
+     "a": "simple10_nostop",
+     "b": "simple10",
+     "median_diff": 0.12916613319999992,
+     "mean_diff": 0.21629526109583339,
+     "a_wins": 0.6666666666666666,
+     "p_two_sided": 0.010797840431913617
+    },
+    {
+     "a": "quarterly10",
+     "b": "quarterly10_stop",
+     "median_diff": 0.11518023155000001,
+     "mean_diff": 0.19506984626458332,
+     "a_wins": 0.8125,
+     "p_two_sided": 0.0003999200159968006
+    },
+    {
+     "a": "quarterly10",
+     "b": "simple10_nostop",
+     "median_diff": 0.019281140649999917,
+     "mean_diff": 0.0001670129979166879,
+     "a_wins": 0.5416666666666666,
+     "p_two_sided": 0.9918016396720656
+    }
+   ]
+  },
+  "US": {
+   "windows": 50,
+   "rows": [
+    {
+     "key": "simple",
+     "label": "단순 5종목(손절)",
+     "median": 0.12787043309978774,
+     "beat_index": 0.5,
+     "median_drawdown": -0.14563729350279864,
+     "trades_per_year": 23.54,
+     "p_value": 0.498500299940012,
+     "p_holm": 1.0,
+     "median_sharpe": 0.7709326819497371
+    },
+    {
+     "key": "simple_nostop",
+     "label": "단순 5종목(손절 없음)",
+     "median": 0.21113385718647515,
+     "beat_index": 0.66,
+     "median_drawdown": -0.1559703071456328,
+     "trades_per_year": 5.0,
+     "p_value": 0.0001999600079984003,
+     "p_holm": 0.0011997600479904018,
+     "median_sharpe": 0.9858815032874741
+    },
+    {
+     "key": "simple10",
+     "label": "단순 10종목(손절)",
+     "median": 0.12710554855837508,
+     "beat_index": 0.46,
+     "median_drawdown": -0.1230084709111195,
+     "trades_per_year": 48.26,
+     "p_value": 0.5012997400519896,
+     "p_holm": 1.0,
+     "median_sharpe": 0.9278499615236537
+    },
+    {
+     "key": "simple10_nostop",
+     "label": "단순 10종목(손절 없음)",
+     "median": 0.2304992272826627,
+     "beat_index": 0.7,
+     "median_drawdown": -0.134615398991782,
+     "trades_per_year": 10.0,
+     "p_value": 0.0001999600079984003,
+     "p_holm": 0.0011997600479904018,
+     "median_sharpe": 1.2657068878271613
+    },
+    {
+     "key": "quarterly10",
+     "label": "석 달 교체 10종목(손절 없음)",
+     "median": 0.19836123939012518,
+     "beat_index": 0.64,
+     "median_drawdown": -0.14545669616785806,
+     "trades_per_year": 57.2,
+     "p_value": 0.029194161167766446,
+     "p_holm": 0.11677664467106579,
+     "median_sharpe": 1.0899507248206612
+    },
+    {
+     "key": "quarterly10_stop",
+     "label": "석 달 교체 10종목(손절 10%)",
+     "median": 0.15934823167711276,
+     "beat_index": 0.52,
+     "median_drawdown": -0.11776901714778848,
+     "trades_per_year": 63.5,
+     "p_value": 0.3785242951409718,
+     "p_holm": 1.0,
+     "median_sharpe": 1.0698599187098636
+    },
+    {
+     "key": "index",
+     "label": "지수 보유",
+     "median": 0.15764205136979526,
+     "beat_index": null,
+     "median_drawdown": -0.10290744664584206,
+     "trades_per_year": 1.0,
+     "p_value": null,
+     "p_holm": null,
+     "median_sharpe": 0.9954519446722141
+    }
+   ],
+   "pairs": [
+    {
+     "a": "simple_nostop",
+     "b": "simple",
+     "median_diff": 0.0594954598887501,
+     "mean_diff": 0.09524492559306057,
+     "a_wins": 0.7,
+     "p_two_sided": 0.0007998400319936012
+    },
+    {
+     "a": "simple10_nostop",
+     "b": "simple10",
+     "median_diff": 0.0740472971303498,
+     "mean_diff": 0.10067759884258802,
+     "a_wins": 0.72,
+     "p_two_sided": 0.0003999200159968006
+    },
+    {
+     "a": "quarterly10",
+     "b": "quarterly10_stop",
+     "median_diff": 0.04754222209745007,
+     "mean_diff": 0.06580078782865946,
+     "a_wins": 0.74,
+     "p_two_sided": 0.04479104179164167
+    },
+    {
+     "a": "quarterly10",
+     "b": "simple10_nostop",
+     "median_diff": -0.0347475263955751,
+     "mean_diff": -0.02912186627775252,
+     "a_wins": 0.46,
+     "p_two_sided": 0.40111977604479104
+    }
+   ]
+  }
+ },
+ "leave_out": {
+  "top_gainers": [
+   [
+    "298040",
+    "효성중공업",
+    28.96
+   ],
+   [
+    "277810",
+    "레인보우로보틱스",
+    23.3
+   ],
+   [
+    "007660",
+    "이수페타시스",
+    21.41
+   ],
+   [
+    "000500",
+    "가온전선",
+    18.45
+   ],
+   [
+    "012450",
+    "한화에어로스페이스",
+    17.51
+   ]
+  ],
+  "minus0": {
+   "windows": 48,
+   "rows": [
+    {
+     "key": "simple",
+     "label": "단순 5종목",
+     "median": 0.21546495884999994,
+     "beat_index": 0.5833333333333334,
+     "median_drawdown": -0.21215916029827542,
+     "trades_per_year": 31.5,
+     "p_value": 0.5882823435312937,
+     "p_holm": 0.5882823435312937,
+     "median_sharpe": 0.9262286067646355
+    },
+    {
+     "key": "quarterly10",
+     "label": "석 달 교체 10종목",
+     "median": 0.4029467900999999,
+     "beat_index": 0.8541666666666666,
+     "median_drawdown": -0.2011842250493826,
+     "trades_per_year": 57.5,
+     "p_value": 0.003799240151969606,
+     "p_holm": 0.007598480303939212,
+     "median_sharpe": 1.5571837545465037
+    },
+    {
+     "key": "index",
+     "label": "지수 보유",
+     "median": 0.07874916104894214,
+     "beat_index": null,
+     "median_drawdown": -0.16973891643825495,
+     "trades_per_year": 1.0,
+     "p_value": null,
+     "p_holm": null,
+     "median_sharpe": 0.5496124593150951
+    }
+   ],
+   "pairs": [
+    {
+     "a": "quarterly10",
+     "b": "simple",
+     "median_diff": 0.18876080800000006,
+     "mean_diff": 0.2362430727479167,
+     "a_wins": 0.7708333333333334,
+     "p_two_sided": 0.003199360127974405
+    }
+   ]
+  },
+  "minus1": {
+   "windows": 48,
+   "rows": [
+    {
+     "key": "simple",
+     "label": "단순 5종목",
+     "median": 0.20859772180000002,
+     "beat_index": 0.5833333333333334,
+     "median_drawdown": -0.21374614093610667,
+     "trades_per_year": 31.0,
+     "p_value": 0.6058788242351529,
+     "p_holm": 0.6058788242351529,
+     "median_sharpe": 0.9296330466424161
+    },
+    {
+     "key": "quarterly10",
+     "label": "석 달 교체 10종목",
+     "median": 0.3666199216499999,
+     "beat_index": 0.8541666666666666,
+     "median_drawdown": -0.20529412173748646,
+     "trades_per_year": 56.875,
+     "p_value": 0.01739652069586083,
+     "p_holm": 0.03479304139172166,
+     "median_sharpe": 1.4703088504980721
+    },
+    {
+     "key": "index",
+     "label": "지수 보유",
+     "median": 0.07874916104894214,
+     "beat_index": null,
+     "median_drawdown": -0.16973891643825495,
+     "trades_per_year": 1.0,
+     "p_value": null,
+     "p_holm": null,
+     "median_sharpe": 0.5496124593150951
+    }
+   ],
+   "pairs": [
+    {
+     "a": "quarterly10",
+     "b": "simple",
+     "median_diff": 0.18873361334999994,
+     "mean_diff": 0.21742816686458336,
+     "a_wins": 0.7291666666666666,
+     "p_two_sided": 0.0023995200959808036
+    }
+   ]
+  },
+  "minus3": {
+   "windows": 48,
+   "rows": [
+    {
+     "key": "simple",
+     "label": "단순 5종목",
+     "median": 0.20399420125,
+     "beat_index": 0.5625,
+     "median_drawdown": -0.21366628745876126,
+     "trades_per_year": 30.541666666666668,
+     "p_value": 0.6882623475304939,
+     "p_holm": 0.6882623475304939,
+     "median_sharpe": 0.8499241640572899
+    },
+    {
+     "key": "quarterly10",
+     "label": "석 달 교체 10종목",
+     "median": 0.32097292835,
+     "beat_index": 0.75,
+     "median_drawdown": -0.19417481994628238,
+     "trades_per_year": 57.0,
+     "p_value": 0.07598480303939212,
+     "p_holm": 0.15196960607878424,
+     "median_sharpe": 1.3850746483417558
+    },
+    {
+     "key": "index",
+     "label": "지수 보유",
+     "median": 0.07874916104894214,
+     "beat_index": null,
+     "median_drawdown": -0.16973891643825495,
+     "trades_per_year": 1.0,
+     "p_value": null,
+     "p_holm": null,
+     "median_sharpe": 0.5496124593150951
+    }
+   ],
+   "pairs": [
+    {
+     "a": "quarterly10",
+     "b": "simple",
+     "median_diff": 0.1621434421000001,
+     "mean_diff": 0.19703040769375,
+     "a_wins": 0.7291666666666666,
+     "p_two_sided": 0.005198960207958408
+    }
+   ]
+  },
+  "minus5": {
+   "windows": 48,
+   "rows": [
+    {
+     "key": "simple",
+     "label": "단순 5종목",
+     "median": 0.15928661455000004,
+     "beat_index": 0.5,
+     "median_drawdown": -0.21030882739712842,
+     "trades_per_year": 30.208333333333332,
+     "p_value": 0.7938412317536493,
+     "p_holm": 0.7938412317536493,
+     "median_sharpe": 0.7405908140688378
+    },
+    {
+     "key": "quarterly10",
+     "label": "석 달 교체 10종목",
+     "median": 0.28939996305000004,
+     "beat_index": 0.75,
+     "median_drawdown": -0.1942917998683527,
+     "trades_per_year": 56.541666666666664,
+     "p_value": 0.1837632473505299,
+     "p_holm": 0.3675264947010598,
+     "median_sharpe": 1.2696877555730919
+    },
+    {
+     "key": "index",
+     "label": "지수 보유",
+     "median": 0.07874916104894214,
+     "beat_index": null,
+     "median_drawdown": -0.16973891643825495,
+     "trades_per_year": 1.0,
+     "p_value": null,
+     "p_holm": null,
+     "median_sharpe": 0.5496124593150951
+    }
+   ],
+   "pairs": [
+    {
+     "a": "quarterly10",
+     "b": "simple",
+     "median_diff": 0.2180397411499999,
+     "mean_diff": 0.18987071251041665,
+     "a_wins": 0.7708333333333334,
+     "p_two_sided": 0.0003999200159968006
+    }
+   ]
+  }
+ }
+}
