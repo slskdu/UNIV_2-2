@@ -5,11 +5,13 @@
   매매가 없는 날도 보냅니다(시장 요약과 포트폴리오 성적은 매일 볼 가치가 있어서).
 - 매매 알림: 장중 5분 확인에서 사고판 것이 있으면 그때 한 번에 묶어서.
 - 오류 알림: app.* 로거의 ERROR를 같은 내용은 1시간에 한 번만, 전체는 1시간에 10건까지.
-Discord 한도: 메시지 2,000자, 임베드 설명 4,096자, 임베드 10개, 합계 6,000자 → 넘으면 잘라 냅니다.
+Discord 한도: 메시지 2,000자, 임베드 설명 4,096자, 임베드 10개, 합계 6,000자 → 넘으면 나눠 보내거나 잘라 냅니다.
+글자 수가 한도 안이어도 본문이 크면 413이라(12-25: 약 11KB 실패, 10.5KB까지는 성공) 메시지당 BYTES_MAX로도 나눕니다.
 """
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import queue
 import threading
@@ -45,7 +47,8 @@ def _clip(text: str, size: int) -> str:
     return text if len(text) <= size else text[: size - 1] + "…"
 
 
-MESSAGES_MAX = 5  # 임베드가 한 메시지 한도를 넘으면 나눠 보내는 최대 개수
+MESSAGES_MAX = 10  # 임베드가 한 메시지 한도를 넘으면 나눠 보내는 최대 개수
+BYTES_MAX = 8000  # 한 메시지의 임베드 본문 크기(UTF-8 JSON)
 
 
 def embed_size(embed: dict[str, Any]) -> int:
@@ -56,27 +59,35 @@ def embed_size(embed: dict[str, Any]) -> int:
     return size
 
 
+def embed_bytes(embed: dict[str, Any]) -> int:
+    """보낼 때의 본문 크기(한글은 글자당 3바이트)."""
+    return len(json.dumps(embed, ensure_ascii=False).encode("utf-8"))
+
+
 def _fit_one(embed: dict[str, Any]) -> dict[str, Any]:
     embed = {**embed, "title": _clip(embed.get("title", ""), 250), "description": _clip(embed.get("description", ""), DESCRIPTION_MAX)}
     over = embed_size(embed) - TOTAL_MAX
     if over > 0:
         embed["description"] = _clip(embed["description"], max(100, len(embed["description"]) - over))
+    while embed_bytes(embed) > BYTES_MAX and len(embed["description"]) > 100:
+        embed["description"] = _clip(embed["description"], max(100, int(len(embed["description"]) * 0.9)))
     return embed
 
 
 def chunk_embeds(embeds: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
-    """한 메시지에 임베드 10개·6,000자(여유 두고 TOTAL_MAX)까지 넣고, 넘치면 다음 메시지로 나눕니다(최대 MESSAGES_MAX개)."""
+    """한 메시지에 임베드 10개·6,000자(여유 두고 TOTAL_MAX)·BYTES_MAX까지 넣고, 넘치면 다음 메시지로 나눕니다(최대 MESSAGES_MAX개)."""
     chunks: list[list[dict[str, Any]]] = []
     current: list[dict[str, Any]] = []
-    total = 0
+    total = weight = 0
     for embed in embeds:
         embed = _fit_one(embed)
-        size = embed_size(embed)
-        if current and (len(current) >= EMBEDS_MAX or total + size > TOTAL_MAX):
+        size, heavy = embed_size(embed), embed_bytes(embed)
+        if current and (len(current) >= EMBEDS_MAX or total + size > TOTAL_MAX or weight + heavy > BYTES_MAX):
             chunks.append(current)
-            current, total = [], 0
+            current, total, weight = [], 0, 0
         current.append(embed)
         total += size
+        weight += heavy
     if current:
         chunks.append(current)
     if len(chunks) > MESSAGES_MAX:
@@ -110,11 +121,18 @@ async def send(content: str = "", embeds: list[dict[str, Any]] | None = None, ki
                      for index, chunk in enumerate(chunks)] or [payload]
     try:
         async with httpx.AsyncClient(timeout=10) as client:
-            for body in payloads:
+            while payloads:
+                body = payloads.pop(0)
                 response = await client.post(get_settings().discord_webhook_url, json=body)
                 if response.status_code == 429:
                     await asyncio.sleep(min(5.0, float(response.json().get("retry_after", 1))))
                     response = await client.post(get_settings().discord_webhook_url, json=body)
+                parts = body.get("embeds") or []
+                if response.status_code == 413 and len(parts) > 1:  # 너무 크면 반으로 나눠 다시(머리말·멘션은 앞쪽에만)
+                    half = len(parts) // 2
+                    rest = {"username": body["username"], "allowed_mentions": {"parse": []}, "embeds": parts[half:]}
+                    payloads[:0] = [{**body, "embeds": parts[:half]}, rest]
+                    continue
                 response.raise_for_status()
         return True
     except httpx.HTTPStatusError as error:  # 웹훅 주소가 로그에 남지 않게 상태 코드와 Discord 응답 앞부분만

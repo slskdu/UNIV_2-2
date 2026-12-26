@@ -252,6 +252,40 @@ class MentionTest(unittest.TestCase):
         self.assertEqual(posts[0]["content"], "머리말")
         self.assertTrue(all("content" not in body for body in posts[1:]))
 
+    def test_message_bytes_limit_and_413_split(self):
+        """글자 수는 한도 안이어도 본문이 크면 나누고, 그래도 413이면 반으로 나눠 다시 보냄(12-25)."""
+        embeds = [{"title": f"정리 ({i})", "description": "가" * 750} for i in range(7)]  # 합계 5,300자, 약 16KB
+        chunks = notify.chunk_embeds(embeds)
+        self.assertEqual([embed["title"] for chunk in chunks for embed in chunk], [embed["title"] for embed in embeds])
+        for chunk in chunks:
+            self.assertLessEqual(sum(notify.embed_bytes(embed) for embed in chunk), notify.BYTES_MAX)
+        alone = notify.chunk_embeds([{"title": "t", "description": "가" * 4096}])[0][0]
+        self.assertLessEqual(notify.embed_bytes(alone), notify.BYTES_MAX)
+
+        delivered = []
+
+        class Client:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def post(self, url, json):
+                if len(json["embeds"]) > 1:
+                    return mock.Mock(status_code=413)
+                delivered.append(json)
+                return mock.Mock(status_code=204, raise_for_status=lambda: None)
+
+        settings = mock.Mock(discord_webhook_url="https://example.invalid/hook", discord_mention_user_id="", notify_stock_alerts=True)
+        with mock.patch.object(notify, "get_settings", return_value=settings), mock.patch.object(notify.httpx, "AsyncClient", Client):
+            self.assertTrue(asyncio.run(notify.send(content="머리말", embeds=embeds, kind="alerts")))
+        self.assertEqual([body["embeds"][0]["title"] for body in delivered], [embed["title"] for embed in embeds])
+        self.assertEqual([body.get("content") for body in delivered], ["머리말"] + [None] * 6)
+
     def test_failed_send_logs_status_without_url(self):
         import httpx
 
